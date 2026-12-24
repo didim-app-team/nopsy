@@ -12,9 +12,9 @@ This file provides guidance to AI coding assistants (Claude Code, Codex, Gemini,
 |------|------|------|
 | `AGENTS.md` (이 파일, 정본) ← `CLAUDE.md`, `GEMINI.md` 심볼릭 | 수행 방법 + 문서 레이아웃 + 현황 | 루트 |
 | `ARCHITECTURE.md` | **계약사항(불변 규칙)** + 컴포넌트 *간* 인터페이스 형태(스키마·레이아웃·이벤트) | 루트 |
-| `README.md` | 저장소 방문자용 소개 + 로컬 quickstart | 루트 |
+| `README.md` | 저장소 방문자용 소개 + 로컬 quickstart (M1.1 생성 예정) | 루트 |
 | `ROADMAP.md` | 수행 계획(마일스톤·순서·미결정 항목) | 루트 |
-| `<comp>/DESIGN.md` | 컴포넌트 *내부* 설계 + `## Commands` (빌드/실행/테스트) | `backend/`, `frontend/`, `???/` |
+| `<comp>/DESIGN.md` | 컴포넌트 *내부* 설계 + `## Commands` (첫 코드 반입 시 생성) | `crates/*/` |
  
 규칙:
  
@@ -35,4 +35,4 @@ This file provides guidance to AI coding assistants (Claude Code, Codex, Gemini,
  
 ## 3. Status
  
-현재 프로젝트는 기획 단계 (사용자와 요구사항 / 기술 스펙 / 일정 계획을 수립)
+아키텍처 계약([ARCHITECTURE.md](ARCHITECTURE.md)) 및 마일스톤 계획([ROADMAP.md](ROADMAP.md)) 수립 완료 — **M1 (`nopsy-gateway` 코어 TDD 구현)** 착수 대기.
