@@ -1,0 +1,415 @@
+//! 조정 루프 테스트: 인메모리 가짜 API 서버(`tower-test` mock)로 실제 `kube::Client` 경로를 검증한다.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use http::{Request, Response};
+use kube::client::Body;
+use nopsy_operator::controller::{cleanup, reconcile_once};
+use nopsy_operator::crd::{NopsyModel, Phase};
+use serde_json::{Value, json};
+
+const NS: &str = "nopsy-serving";
+const CR: &str = "exaone";
+const CR_PATH: &str = "/apis/nopsy.ai/v1alpha1/namespaces/nopsy-serving/nopsymodels/exaone";
+const DEPLOY: &str = "/apis/apps/v1/namespaces/nopsy-serving/deployments/exaone";
+const PVC: &str = "/api/v1/namespaces/nopsy-serving/persistentvolumeclaims/exaone-compile-cache";
+const CM: &str = "/api/v1/namespaces/nopsy-serving/configmaps/nopsy-model-catalog";
+
+#[derive(Default)]
+struct State {
+    objects: BTreeMap<String, Value>,
+    log: Vec<(String, String)>,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<State>>);
+
+fn status_json(code: u16, reason: &str) -> Value {
+    json!({"kind":"Status","apiVersion":"v1","metadata":{},"status":if code<300 {"Success"} else {"Failure"},
+           "message":reason,"reason":reason,"code":code})
+}
+
+fn matches_selector(obj: &Value, sel: &str) -> bool {
+    sel.split(',').filter(|s| !s.is_empty()).all(|kv| {
+        let (k, v) = kv.split_once('=').unwrap();
+        obj["metadata"]["labels"][k] == v
+    })
+}
+
+impl Fake {
+    fn client(&self) -> kube::Client {
+        let (svc, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let me = self.clone();
+        tokio::spawn(async move {
+            while let Some((req, send)) = handle.next_request().await {
+                let (code, body) = me.handle(req).await;
+                send.send_response(
+                    Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                        .unwrap(),
+                );
+            }
+        });
+        kube::Client::new(svc, NS)
+    }
+
+    async fn handle(&self, req: Request<Body>) -> (u16, Value) {
+        let method = req.method().to_string();
+        let path = req.uri().path().to_string();
+        let query = req.uri().query().unwrap_or("").to_string();
+        let bytes = req.into_body().collect_bytes().await.unwrap();
+        let mut st = self.0.lock().unwrap();
+        st.log.push((method.clone(), path.clone()));
+        match method.as_str() {
+            "GET" => {
+                if let Some(o) = st.objects.get(&path) {
+                    return (200, o.clone());
+                }
+                let prefix = format!("{path}/");
+                let sel = query
+                    .split('&')
+                    .find_map(|q| q.strip_prefix("labelSelector="))
+                    .map(|s| s.replace("%3D", "=").replace("%2C", ",").replace("%2F", "/"))
+                    .unwrap_or_default();
+                let items: Vec<Value> = st
+                    .objects
+                    .iter()
+                    .filter(|(k, o)| {
+                        k.strip_prefix(&prefix).is_some_and(|r| !r.contains('/')) && matches_selector(o, &sel)
+                    })
+                    .map(|(_, o)| o.clone())
+                    .collect();
+                if !items.is_empty() || is_collection(&path) {
+                    return (
+                        200,
+                        json!({"apiVersion":"v1","kind":"List","metadata":{},"items":items}),
+                    );
+                }
+                (404, status_json(404, "NotFound"))
+            }
+            "PATCH" => {
+                let body: Value = serde_json::from_slice(&bytes).unwrap();
+                if let Some(base) = path.strip_suffix("/status") {
+                    let Some(o) = st.objects.get_mut(base) else {
+                        return (404, status_json(404, "NotFound"));
+                    };
+                    o["status"] = body["status"].clone();
+                    return (200, o.clone());
+                }
+                let mut obj = body;
+                if let Some(old) = st.objects.get(&path)
+                    && !old["status"].is_null()
+                {
+                    obj["status"] = old["status"].clone();
+                }
+                st.objects.insert(path, obj.clone());
+                (200, obj)
+            }
+            "DELETE" => {
+                st.objects.remove(&path);
+                (200, status_json(200, "Deleted"))
+            }
+            m => panic!("unexpected {m} {path}"),
+        }
+    }
+
+    fn put(&self, path: &str, v: Value) {
+        self.0.lock().unwrap().objects.insert(path.into(), v);
+    }
+    fn get(&self, path: &str) -> Option<Value> {
+        self.0.lock().unwrap().objects.get(path).cloned()
+    }
+    fn mark(&self) -> usize {
+        self.0.lock().unwrap().log.len()
+    }
+    fn writes_since(&self, mark: usize) -> Vec<String> {
+        self.0.lock().unwrap().log[mark..]
+            .iter()
+            .filter(|(m, _)| m != "GET")
+            .map(|(m, p)| {
+                format!(
+                    "{m} {}",
+                    p.rsplit('/')
+                        .take(2)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("/")
+                )
+            })
+            .collect()
+    }
+}
+
+fn is_collection(path: &str) -> bool {
+    path.ends_with("/nopsymodels") || path.ends_with("/jobs")
+}
+
+fn cr_json(extra_spec: Value) -> Value {
+    let mut spec: Value = serde_yaml::from_str(
+        r#"
+servedModelName: exaone-3.5-32b
+source: { hfId: LGAI/EXAONE-3.5-32B-Instruct, revision: 0123456789abcdef0123456789abcdef01234567 }
+task: chat
+image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+npu: { product: RBLN-CA25, devicesPerReplica: 4 }
+replicas: 1
+engine: { modelImpl: transformers, maxModelLen: 8192, blockSize: 4096, maxNumBatchedTokens: 128, maxNumSeqs: 4 }
+compileCache: { storageClassName: rwx, size: 100Gi }
+"#,
+    )
+    .unwrap();
+    for (k, v) in extra_spec.as_object().into_iter().flatten() {
+        spec[k] = v.clone();
+    }
+    json!({"apiVersion":"nopsy.ai/v1alpha1","kind":"NopsyModel",
+           "metadata":{"name":CR,"namespace":NS,"uid":"uid-1"},"spec":spec})
+}
+
+async fn current(fake: &Fake) -> NopsyModel {
+    serde_json::from_value(fake.get(CR_PATH).unwrap()).unwrap()
+}
+
+fn phase(fake: &Fake) -> String {
+    fake.get(CR_PATH).unwrap()["status"]["phase"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+fn warmup_path(fake: &Fake) -> String {
+    fake.0
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .find(|k| k.contains("/jobs/exaone-warmup-"))
+        .cloned()
+        .expect("warmup job")
+}
+
+fn deploy_ready(fake: &Fake, hash_of: &Value, ready: i64) {
+    let mut d = hash_of.clone();
+    d["status"] = json!({"readyReplicas": ready, "updatedReplicas": ready, "replicas": ready});
+    fake.put(DEPLOY, d);
+}
+
+#[tokio::test]
+async fn first_deploy_orders_pvc_before_warmup_and_creates_no_deployment() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, cr_json(json!({})));
+    let client = fake.client();
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let w = fake.writes_since(m);
+    let pos = |needle: &str| {
+        w.iter()
+            .position(|x| x.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} in {w:?}"))
+    };
+    assert!(pos("persistentvolumeclaims") < pos("jobs"), "PVC → Warm-up: {w:?}");
+    assert!(
+        !w.iter().any(|x| x.contains("deployments")),
+        "Warm-up 전에는 Deployment 없음: {w:?}"
+    );
+    assert_eq!(phase(&fake), "WarmingUp");
+    // 카탈로그 ConfigMap은 존재하되 비어 있다(게이트웨이 마운트용).
+    assert!(fake.get(CM).unwrap()["data"]["models.yaml"].as_str().unwrap().trim() == "[]");
+}
+
+#[tokio::test]
+async fn full_lifecycle_warmup_rollout_ready_and_catalog() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, cr_json(json!({})));
+    let client = fake.client();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    // Warm-up 진행 중 → Deployment 없음.
+    let wp = warmup_path(&fake);
+    fake.0.lock().unwrap().objects.get_mut(&wp).unwrap()["status"] = json!({"active": 1});
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert!(!fake.writes_since(m).iter().any(|x| x.contains("deployments")));
+    // Warm-up 성공 → Deployment 롤아웃.
+    let wp = warmup_path(&fake);
+    fake.0.lock().unwrap().objects.get_mut(&wp).unwrap()["status"] = json!({"succeeded": 1});
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let d = fake.get(DEPLOY).expect("deployment applied");
+    assert_eq!(d["spec"]["replicas"], 1);
+    assert_eq!(phase(&fake), "WarmingUp");
+    // 아직 Ready 아님 → 카탈로그 비어 있음. Pod Ready 후 → Ready + 카탈로그 반영.
+    assert_eq!(
+        fake.get(CM).unwrap()["data"]["models.yaml"].as_str().unwrap().trim(),
+        "[]"
+    );
+    deploy_ready(&fake, &d, 1);
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(phase(&fake), "Ready");
+    let st = fake.get(CR_PATH).unwrap()["status"].clone();
+    assert_eq!(st["readyReplicas"], 1);
+    let cat = fake.get(CM).unwrap()["data"]["models.yaml"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let models = nopsy_operator::catalog::from_yaml(&cat);
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].name, "exaone-3.5-32b");
+    assert_eq!(models[0].max_model_len, 8192);
+}
+
+async fn ready_model(fake: &Fake, client: &kube::Client) -> Value {
+    reconcile_once(&current(fake).await, client).await.unwrap();
+    let wp = warmup_path(fake);
+    fake.0.lock().unwrap().objects.get_mut(&wp).unwrap()["status"] = json!({"succeeded": 1});
+    reconcile_once(&current(fake).await, client).await.unwrap();
+    let d = fake.get(DEPLOY).unwrap();
+    deploy_ready(fake, &d, 1);
+    reconcile_once(&current(fake).await, client).await.unwrap();
+    assert_eq!(phase(fake), "Ready");
+    fake.get(DEPLOY).unwrap()
+}
+
+#[tokio::test]
+async fn failed_warmup_keeps_old_deployment_and_catalog_and_marks_degraded() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, cr_json(json!({})));
+    let client = fake.client();
+    let old = ready_model(&fake, &client).await;
+    // 스펙 변경(새 해시) → 새 Warm-up Job.
+    let mut cr = fake.get(CR_PATH).unwrap();
+    cr["spec"]["engine"]["maxModelLen"] = json!(4096);
+    fake.put(CR_PATH, cr);
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(phase(&fake), "WarmingUp");
+    let jobs: Vec<String> = fake
+        .0
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .filter(|k| k.contains("/jobs/"))
+        .cloned()
+        .collect();
+    assert_eq!(jobs.len(), 2, "이전 해시 Job과 새 Job: {jobs:?}");
+    let new_job = jobs
+        .iter()
+        .find(|j| **j != warmup_path_old(&jobs, &fake))
+        .cloned()
+        .unwrap();
+    fake.0.lock().unwrap().objects.get_mut(&new_job).unwrap()["status"] = json!({"failed": 2, "conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded","message":"Job has reached the specified backoff limit"}]});
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert!(
+        !fake.writes_since(m).iter().any(|x| x.contains("deployments")),
+        "기존 Deployment 불변"
+    );
+    assert_eq!(fake.get(DEPLOY).unwrap(), {
+        let mut o = old.clone();
+        o["status"] = fake.get(DEPLOY).unwrap()["status"].clone();
+        o
+    });
+    let st = fake.get(CR_PATH).unwrap()["status"].clone();
+    assert_eq!(st["phase"], "Degraded");
+    assert!(st["message"].as_str().unwrap().contains("warm-up failed"));
+    assert_eq!(st["readyReplicas"], 1);
+    // 카탈로그는 이전 사양(8192) 유지.
+    let cat = nopsy_operator::catalog::from_yaml(fake.get(CM).unwrap()["data"]["models.yaml"].as_str().unwrap());
+    assert_eq!(cat[0].max_model_len, 8192);
+}
+
+/// 이전 해시의 Job 경로(= Deployment 어노테이션 해시의 앞 16자를 이름에 가진 것).
+fn warmup_path_old(jobs: &[String], fake: &Fake) -> String {
+    let h = fake.get(DEPLOY).unwrap()["spec"]["template"]["metadata"]["annotations"]["nopsy.ai/spec-hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    jobs.iter().find(|j| j.ends_with(&h[..8])).cloned().unwrap()
+}
+
+#[tokio::test]
+async fn stale_warmup_jobs_are_removed_once_ready() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, cr_json(json!({})));
+    let client = fake.client();
+    ready_model(&fake, &client).await;
+    // 이전 해시의 Job이 남아 있다고 가정.
+    let mut stale = fake.get(&warmup_path(&fake)).unwrap();
+    stale["metadata"]["name"] = json!("exaone-warmup-deadbeef");
+    stale["metadata"]["labels"]["nopsy.ai/spec-hash"] = json!("deadbeefdeadbeef");
+    fake.put(
+        "/apis/batch/v1/namespaces/nopsy-serving/jobs/exaone-warmup-deadbeef",
+        stale,
+    );
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert!(
+        fake.get("/apis/batch/v1/namespaces/nopsy-serving/jobs/exaone-warmup-deadbeef")
+            .is_none()
+    );
+    assert!(fake.get(&warmup_path(&fake)).is_some(), "현재 해시 Job은 유지");
+}
+
+#[tokio::test]
+async fn invalid_spec_sets_invalid_status_and_creates_nothing() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, cr_json(json!({"engine": {"modelImpl":"transformers","maxModelLen":8192,"blockSize":12288,"maxNumBatchedTokens":128,"maxNumSeqs":4}})));
+    let client = fake.client();
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let w = fake.writes_since(m);
+    assert!(
+        !w.iter()
+            .any(|x| x.contains("jobs") || x.contains("deployments") || x.contains("persistentvolumeclaims")),
+        "{w:?}"
+    );
+    let st = fake.get(CR_PATH).unwrap()["status"].clone();
+    assert_eq!(st["phase"], "Invalid");
+    assert!(st["message"].as_str().unwrap().contains("power of two"));
+}
+
+#[tokio::test]
+async fn cleanup_on_delete_drops_catalog_entry_but_keeps_pvc() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, cr_json(json!({})));
+    let client = fake.client();
+    ready_model(&fake, &client).await;
+    assert_eq!(
+        nopsy_operator::catalog::from_yaml(fake.get(CM).unwrap()["data"]["models.yaml"].as_str().unwrap()).len(),
+        1
+    );
+    let cr = current(&fake).await;
+    let m = fake.mark();
+    cleanup(&cr, &client).await.unwrap();
+    assert!(
+        nopsy_operator::catalog::from_yaml(fake.get(CM).unwrap()["data"]["models.yaml"].as_str().unwrap()).is_empty(),
+        "삭제되는 CR은 카탈로그에서 제거"
+    );
+    assert!(
+        !fake.0.lock().unwrap().log[m..].iter().any(|(m, _)| m == "DELETE"),
+        "cleanup은 아무것도 삭제하지 않는다(PVC 보존)"
+    );
+    assert!(fake.get(PVC).is_some());
+}
+
+#[tokio::test]
+async fn scaling_replicas_updates_deployment_without_new_warmup() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, cr_json(json!({})));
+    let client = fake.client();
+    ready_model(&fake, &client).await;
+    let mut cr = fake.get(CR_PATH).unwrap();
+    cr["spec"]["replicas"] = json!(3);
+    fake.put(CR_PATH, cr);
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let w = fake.writes_since(m);
+    assert!(
+        w.iter().any(|x| x.contains("deployments")) && !w.iter().any(|x| x.contains("jobs/")),
+        "{w:?}"
+    );
+    assert_eq!(fake.get(DEPLOY).unwrap()["spec"]["replicas"], 3);
+    assert_eq!(phase(&fake), "WarmingUp");
+    let _ = Phase::Ready;
+}

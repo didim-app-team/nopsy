@@ -29,6 +29,8 @@ pub const DEVICE_CLASS: &str = "npu.rebellions.ai";
 pub const PCIE_ROOT_ATTR: &str = "resource.kubernetes.io/pcieRoot";
 pub const MANAGED_BY: &str = "nopsy-operator";
 pub const CATALOG_CONFIGMAP: &str = "nopsy-model-catalog";
+/// Warm-up Job 라벨(앞 16자)·Deployment Pod 템플릿 어노테이션(전체)에 기록하는 `observedSpecHash` 키.
+pub const HASH_KEY: &str = "nopsy.ai/spec-hash";
 
 /// Cold Compile을 견디는 기동 프로브: 10s × 360 = 최대 1시간.
 const STARTUP_FAILURE_THRESHOLD: i32 = 360;
@@ -290,7 +292,7 @@ pub fn render(nm: &NopsyModel) -> Result<Rendered, Vec<String>> {
             format!("{cr_name}-warmup-{}", &hash[..8]),
             {
                 let mut l = labels(model, &[("nopsy.ai/role", "warmup")]);
-                l.insert("nopsy.ai/spec-hash".into(), hash[..16].to_string());
+                l.insert(HASH_KEY.into(), hash[..16].to_string());
                 l
             },
             true,
@@ -328,7 +330,7 @@ pub fn render(nm: &NopsyModel) -> Result<Rendered, Vec<String>> {
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
                     labels: Some(selector.clone()),
-                    annotations: Some(BTreeMap::from([("nopsy.ai/spec-hash".to_string(), hash.clone())])),
+                    annotations: Some(BTreeMap::from([(HASH_KEY.to_string(), hash.clone())])),
                     ..ObjectMeta::default()
                 }),
                 spec: Some(pod_spec(&ctx, false)),

@@ -36,6 +36,20 @@
 
 `<cr>` = CR 이름. `ResourceClaimTemplate` `<cr>-npu`, PVC `<cr>-compile-cache`, `Deployment`·`Service` `<cr>`, Warm-up `Job` `<cr>-warmup-<hash8>`(spec가 바뀌면 새 `Job`). 모든 리소스에 `app.kubernetes.io/managed-by=nopsy-operator`, `nopsy.ai/model=<servedModelName>`, Pod에는 `nopsy.ai/role=agg`. Warm-up `Job` Pod에는 `nopsy.ai/model`을 붙이지 않는다(telemetry·`Service`가 워밍업 Pod를 서빙 엔드포인트로 오인하지 않도록 `nopsy.ai/role=warmup`).
 
+## 조정 루프 (M5.2)
+
+| 모듈 | 책임 |
+|------|------|
+| `plan` | 순수 함수. 관측(`Observed`: 현재 해시 Warm-up Job 상태, Deployment 해시·Ready) → 단계 목록 + `status`. 같은 해시 서빙 중이면 `Deployment`만 재적용(레플리카 변경, Warm-up 없음), 새 해시면 Warm-up 시작 → 진행 중 대기 → 성공 시 롤아웃, 실패 시 `Degraded`(기존 Deployment 불변) |
+| `catalog` | 순수 함수. 네임스페이스의 모든 CR로 `models.yaml`을 집계. 현재 스펙이 `Ready`로 서빙 중일 때만 항목 갱신, 롤아웃·Warm-up 실패 중에는 직전 항목 유지, CR이 사라지면 제거 |
+| `controller` | `kube` I/O: Server-Side Apply(`nopsy-operator` manager), Job/Deployment 관측, `status` 병합 패치, 카탈로그 ConfigMap(`nopsy-model-catalog`) 적용, `Ready` 후 이전 해시 Warm-up Job 삭제. finalizer `nopsy.ai/finalizer`(삭제 시 카탈로그에서만 제거, PVC는 ownerRef가 없어 보존) |
+
+- 단계 순서: ResourceClaimTemplate → PVC → Service → (Warm-up Job \| Deployment) → `status` → 카탈로그. 검증 실패 CR은 아무 리소스도 만들지 않고 `phase: Invalid`와 모든 위반 사유를 기록한다.
+- 재조정 간격: `Ready` 300s, 그 외 10s. 소유한 `Deployment`·`Job` 변경도 재조정을 유발한다.
+- 카탈로그 ConfigMap은 CR과 **같은 네임스페이스**에 하나(`models.yaml` = 게이트웨이 `ModelSpec` 목록)이며 게이트웨이를 같은 네임스페이스에 두고 마운트한다(`deploy/SETUP.md`).
+- Job 상태: `status.succeeded>0` → 성공, `Failed=True` 조건 → 실패, 그 외 진행 중. Deployment Ready는 `min(readyReplicas, updatedReplicas)`.
+- rustls: `kube`의 `ring` feature로 암호 제공자를 고정한다(미지정 시 런타임 패닉).
+
 ## 가정·한계
 
 - Warm-up `Job`은 서빙과 같은 이미지·인자로 서버를 띄워 `/health`가 응답하면(= 컴파일·warm-up 완료) 서버를 종료하고 성공 종료한다.
@@ -45,10 +59,14 @@
 ## Commands
 
 ```bash
-cargo test -p nopsy-operator                      # 검증 테이블·렌더러 골든·CRD 일치 (외부 의존 없음)
+cargo test -p nopsy-operator                      # 검증 테이블·렌더러 골든·CRD 일치·조정 루프(가짜 API 서버) (외부 의존 없음)
 UPDATE_GOLDEN=1 cargo test -p nopsy-operator --test render golden   # 골든 갱신 후 git diff 검토
 UPDATE_CRD=1 cargo test -p nopsy-operator --test crd                # CRD 매니페스트 갱신
 cargo run -p nopsy-operator -- crdgen             # CRD YAML 출력
+cargo run -p nopsy-operator -- run                # 컨트롤러 실행(현재 kubeconfig/in-cluster)
+# 실제 API 서버 통합 테스트(kind, DRA·NPU 없음 → Warm-up Pod는 Pending):
+kind create cluster --name nopsy-test --image kindest/node:v1.34.0
+NOPSY_TEST_KUBE_CONTEXT=kind-nopsy-test cargo test -p nopsy-operator --test kind -- --include-ignored
 ```
 
 골든 입력은 `deploy/k8s/base/samples/*.yaml`(태스크별 샘플 6종)과 `tests/fixtures/*.yaml`(RDS 등 테스트 전용)이다.

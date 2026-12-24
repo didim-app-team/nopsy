@@ -18,7 +18,7 @@
 | **M2** | RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 태스크·모달리티 인식 모델 라우팅 | `nopsy-proto`, `nopsy-telemetry`, Valkey 헬스 연동 | 완료 |
 | **M3** | 2단계 스트리밍 가드레일 + 멀티모달 입력·SSRF 보안 가드 | `nopsy-gateway` 가드레일·미디어 검증 모듈 | 완료 |
 | **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 완료 |
-| **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 진행 중 (5.1 완료) |
+| **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 진행 중 (5.1·5.2 완료) |
 | **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 예정 |
 
 ---

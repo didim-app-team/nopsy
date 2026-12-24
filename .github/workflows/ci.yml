@@ -37,3 +37,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace -- --ignored
+
+  operator-kind:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: nopsy-test
+          node_image: kindest/node:v1.34.0
+      - run: cargo test -p nopsy-operator --test kind -- --include-ignored
+        env:
+          NOPSY_TEST_KUBE_CONTEXT: kind-nopsy-test
