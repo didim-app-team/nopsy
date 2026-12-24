@@ -13,11 +13,9 @@ fn chat_body(model: &str) -> serde_json::Value {
 async fn chat_non_stream_proxies_and_sets_headers() {
     let (addr, mock) = spawn_mock().await;
     let app = app(addr);
-    let r = send(
-        &app,
-        post_json("/v1/chat/completions", Some(TOKEN), chat_body("exaone")),
-    )
-    .await;
+    let mut body = chat_body("exaone");
+    body["temperature"] = json!(0.0);
+    let r = send(&app, post_json("/v1/chat/completions", Some(TOKEN), body)).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.json()["choices"][0]["message"]["content"], "hello");
     assert!(r.headers.contains_key("x-nopsy-request-id"));

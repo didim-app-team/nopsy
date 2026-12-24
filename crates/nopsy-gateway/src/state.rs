@@ -3,6 +3,7 @@ use std::sync::Arc;
 use nopsy_common::{EndpointRouter, GuardrailEngine, KeyStore, ModelRouter, QuotaLimiter, TokenEstimator};
 
 use crate::audit::{AuditSink, NoopAudit};
+use crate::cache::store::TieredCache;
 use crate::estimator::ApproxTokenEstimator;
 use crate::media::MediaPolicy;
 use crate::metrics::Metrics;
@@ -24,6 +25,8 @@ pub struct AppState {
     pub http: reqwest::Client,
     pub audit: Arc<dyn AuditSink>,
     pub media: Arc<MediaPolicy>,
+    /// M4.1 Exact 캐시. `None`이면 조회·적재 없이 판정(MISS/BYPASS)만 헤더에 반영한다.
+    pub cache: Option<Arc<TieredCache>>,
     pub max_audio_upload_bytes: usize,
     pub max_json_body_bytes: usize,
     /// 내부 Ollama 리스너 전용: 무인증 요청을 이 `key_id`로 매핑한다.
@@ -48,6 +51,7 @@ impl AppState {
             http: reqwest::Client::new(),
             audit: Arc::new(NoopAudit),
             media: Arc::new(MediaPolicy::default()),
+            cache: None,
             max_audio_upload_bytes: DEFAULT_MAX_AUDIO_UPLOAD_BYTES,
             max_json_body_bytes: DEFAULT_MAX_JSON_BODY_BYTES,
             default_key_id: None,
@@ -61,6 +65,11 @@ impl AppState {
 
     pub fn with_media(mut self, media: MediaPolicy) -> Self {
         self.media = Arc::new(media);
+        self
+    }
+
+    pub fn with_cache(mut self, cache: Arc<TieredCache>) -> Self {
+        self.cache = Some(cache);
         self
     }
 

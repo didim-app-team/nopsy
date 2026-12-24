@@ -113,3 +113,34 @@ async fn invalid_requests_do_not_consume_quota() {
     let r = send(&app, post_json("/v1/chat/completions", Some(TOKEN), body(false))).await;
     assert_eq!(r.status, StatusCode::OK);
 }
+
+#[tokio::test]
+#[ignore = "requires valkey"]
+async fn cache_hit_counts_request_and_cache_hit_but_no_tokens() {
+    let (addr, mock) = spawn_mock().await;
+    let mut k = key();
+    k.tenant_id = format!("ten_{}", uuid::Uuid::now_v7().simple());
+    let (tenant, key_id) = (k.tenant_id.clone(), k.key_id.clone());
+    let limiter = ValkeyQuotaLimiter::connect(&url()).await.unwrap();
+    let cache = nopsy_gateway::cache::store::TieredCache::new(nopsy_gateway::cache::CacheSettings::default(), None);
+    let state = state_with_key(addr, k).with_quota(Arc::new(limiter)).with_cache(cache);
+    let app = nopsy_gateway::build_router(state);
+    let b = json!({"model":"exaone","temperature":0.0,"messages":[{"role":"user","content":"hi"}]});
+    let a = send(&app, post_json("/v1/chat/completions", Some(TOKEN), b.clone())).await;
+    assert_eq!(a.headers["x-nopsy-cache-status"], "MISS");
+    let c = send(&app, post_json("/v1/chat/completions", Some(TOKEN), b)).await;
+    assert_eq!(c.headers["x-nopsy-cache-status"], "HIT_L1");
+    assert_eq!(mock.received.lock().unwrap().len(), 1);
+    let mut h = usage_hash(&tenant, &key_id).await;
+    for _ in 0..50 {
+        if h.get("exaone:requests") == Some(&2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        h = usage_hash(&tenant, &key_id).await;
+    }
+    assert_eq!(h["exaone:requests"], 2);
+    assert_eq!(h["exaone:cache_hits"], 1);
+    assert_eq!(h["exaone:prompt_tokens"], 3, "적중 요청은 토큰을 집계하지 않는다");
+    assert_eq!(h["exaone:completion_tokens"], 2);
+}

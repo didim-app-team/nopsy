@@ -2,6 +2,7 @@
 
 pub mod affinity;
 pub mod audit;
+pub mod cache;
 pub mod catalog;
 pub mod config;
 pub mod endpoints;

@@ -95,15 +95,19 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 
 - **캐시 강제 우회(`BYPASS`) 조건**:
   1. 입력 가드레일이 `BLOCKED` 또는 `REDACTED`(Round-trip PII/시크릿 감지 1건 이상)로 판정한 요청.
-  2. `Cache-Control: no-cache` 헤더 포함 또는 `temperature > cache_max_temperature` 비결정적 샘플링 요청.
+  2. `Cache-Control: no-cache`·`no-store` 헤더 포함 또는 `temperature > cache_max_temperature`(기본 `0.0`) 비결정적 샘플링 요청. `temperature`를 생략한 `chat` 요청은 서버 기본값(비결정)으로 간주해 우회한다.
   3. `rerank`·`audio_transcription` 태스크 요청, 또는 `image`·`audio` 모달리티 입력이 1개 이상 포함된 요청(§1.9, §3.9).
   4. **L3 시맨틱 캐시 한정 추가 우회**: `embedding` 태스크 요청(L1·L2 Exact만 허용), 멀티턴 `chat` 대화(`user` 역할 메시지 2개 이상 또는 `tool` 역할 메시지 포함) 및 `tool_choice != "none"` 요청은 L1·L2 Exact 캐시만 조회하고 L3는 `BYPASS`한다.
+  5. 폴백으로 1순위가 아닌 모델에 라우팅된 요청(§1.7), Ollama 프로토콜 요청(M4.1 범위 밖; OpenAI 호환 경로만 캐시).
+- **쿼터와의 관계**: 캐시 조회는 쿼터 승인 이후에 수행하므로 RPM·동시성 한도는 적중에도 적용되고, 선차감 토큰은 환불되며 `requests`·`cache_hits`만 집계된다(§3.2).
 - **적재(Write) 허용 조건**: 출력 가드레일 개입이 `ALLOW`(또는 출력 스캔 비대상 태스크)이고, `chat`은 `finish_reason == "stop"`, 텍스트 전용 `embedding`은 `200 OK`로 정상 완결되었으며, 직렬화 응답 크기가 `max_cacheable_response_bytes`(기본 `262144` 바이트) 이하인 응답만 캐시에 저장한다.
 - **네임스페이스 해시 (`namespace_hash`)**:
   - `SHA256(tenant_id || "\0" || task || "\0" || model_alias || "\0" || system_prompt_hash || "\0" || tools_schema_hash || "\0" || guard_policy_version)` (`embedding`은 `system_prompt_hash`·`tools_schema_hash`를 빈 값으로 고정)
 - **L1 (`moka`) & L2 (`Valkey`) Exact 키**:
-  - `chat`: `nopsy:cache:v1:{namespace_hash}:{SHA256(normalized_messages || canonical_sampling_params)}` (`canonical_sampling_params` 필수 필드: `temperature`, `top_p`, `max_tokens`/`max_completion_tokens`, `stop`, `response_format`, `tool_choice`, `seed`)
-  - `embedding` (텍스트 전용): `nopsy:cache:v1:{namespace_hash}:{SHA256(normalized_inputs || encoding_format || dimensions)}`
+  - `chat`: `nopsy:cache:v1:{namespace_hash}:{SHA256(normalized_messages || canonical_sampling_params || stream)}` — `canonical_sampling_params`는 본문에서 `model`·`messages`·`tools`(→ `tools_schema_hash`)·`stream`·`stream_options`·`user`·`metadata`를 뺀 **나머지 모든 필드**의 정렬 JSON이다(`temperature`, `top_p`, `max_tokens`/`max_completion_tokens`, `stop`, `response_format`, `tool_choice`, `seed` 필수 포함. 허용 목록 방식은 `n`·`logprobs`·`frequency_penalty` 등 출력에 영향을 주는 새 필드가 키에서 빠지는 오염을 만들 수 있다). `stream` 여부는 키에 포함한다(스트림 적중은 저장된 SSE를 그대로 리플레이하고, 비스트리밍 적중은 저장된 JSON을 반환한다). `normalized_messages`는 문자열 콘텐츠의 앞뒤 공백 제거·`\r\n`→`\n`·텍스트 파트 배열의 문자열 병합을 적용한 `messages` JSON이다.
+  - `embedding` (텍스트 전용): `nopsy:cache:v1:{namespace_hash}:{SHA256(normalized_inputs || encoding_format || dimensions)}` (`normalized_inputs`: `input`을 항상 배열로 만들고 각 문자열의 앞뒤 공백을 제거, `encoding_format` 기본 `float`)
+  - `guard_policy_version`은 `{key.guard_policy_id}@{cache.guard_policy_version}`이다. 가드레일 규칙을 바꾸면 설정의 버전을 올려 기존 항목을 무효화한다.
+  - L1은 응답 바이트 가중치 상한·TTL, L2는 TTL(`SET EX`)을 쓴다. L2 적중은 L1에 승격한다. 저장 값은 1바이트 종류 태그(`J`=JSON, `S`=SSE) + 응답 본문이다. L2 장애는 Miss로 취급하고 요청을 막지 않는다.
 - **L3 (`VectorStore` trait) Semantic Entry 및 만료 처리**: 구현체(Valkey Search / pgvector / 프로세스 내 HNSW / Qdrant)는 M4 착수 전 벤치마크로 확정한다([ROADMAP.md](ROADMAP.md) §3). 어떤 구현체든 아래 계약을 만족해야 한다.
   - 조회 시 필수 필터: `namespace_hash == <hash>` AND `expires_at_unix_ms > <now>` 조건 하에 `cosine_similarity >= similarity_threshold` (기본 `0.94`).
   - `response_valkey_ref` 본문 조회 시 Valkey TTL 만료로 키가 없으면 Miss로 처리하고 비동기 백그라운드 태스크로 해당 벡터 엔트리를 삭제(Lazy Eviction)한다. 구현체가 키 단위 TTL을 네이티브로 지원하면 이 정리 경로는 생략할 수 있다.

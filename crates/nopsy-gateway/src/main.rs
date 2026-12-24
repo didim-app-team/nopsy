@@ -81,6 +81,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    if let Some(settings) = cfg.cache.clone() {
+        let l2: Option<Arc<dyn nopsy_common::CacheStore>> = match &cfg.valkey_url {
+            Some(url) => Some(Arc::new(nopsy_gateway::cache::store::ValkeyCache::connect(url).await?)),
+            None => None,
+        };
+        tracing::info!(l2 = l2.is_some(), "exact cache enabled");
+        state = state.with_cache(nopsy_gateway::cache::store::TieredCache::new(settings, l2));
+    }
     if let Some(url) = &cfg.valkey_url {
         state = state.with_quota(Arc::new(ValkeyQuotaLimiter::connect(url).await?));
     } else {

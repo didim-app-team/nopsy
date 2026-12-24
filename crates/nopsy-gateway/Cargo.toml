@@ -23,6 +23,7 @@ futures.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 http.workspace = true
+moka.workspace = true
 notify.workspace = true
 prometheus.workspace = true
 redis.workspace = true

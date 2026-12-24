@@ -16,6 +16,9 @@ use nopsy_common::{
 use serde_json::{Map, Value, json};
 
 use crate::audit::{AuditCtx, SharedAction};
+use crate::cache::policy::{self, Decision};
+use crate::cache::record::{self as cache_record, CacheWrite};
+use crate::cache::store::{Entry, Kind, Tier};
 use crate::error::ApiError;
 use crate::guardrail;
 use crate::metrics::Obs;
@@ -370,15 +373,74 @@ async fn json_endpoint(
         )
         .await?;
         let mut st = admit(&state, &key, &mut r, &mut obs).await?;
+        // 캐시 판정: 쿼터 승인 뒤에 조회하므로 RPM·동시성 한도는 적중에도 적용된다.
+        let default_settings = crate::cache::CacheSettings::default();
+        let decision = policy::decide(&policy::Ctx {
+            settings: state.cache.as_ref().map_or(&default_settings, |c| &c.settings),
+            key: &key,
+            headers: &headers,
+            req: &r.req,
+            body: &r.upstream_body,
+            guardrail: r.guardrail,
+            fallback_hops: r.routing.fallback_attempts,
+        });
+        let mut status = "MISS";
+        let mut cache_write = None;
+        match decision {
+            Decision::Bypass(_) => status = "BYPASS",
+            Decision::Eligible(plan) => {
+                if let Some(cache) = &state.cache {
+                    if let Some((entry, tier)) = cache.get(&plan.key).await {
+                        return Ok(cache_hit(&r, st, entry, tier).await);
+                    }
+                    cache_write = Some(CacheWrite {
+                        cache: cache.clone(),
+                        key: plan.key,
+                        task,
+                    });
+                }
+            }
+        }
         let resp = dispatch(&state, &mut r, &mut st, |r| {
             Ok(state.http.post(&r.url).json(&r.upstream_body))
         })
         .await?;
-        let meta = r.meta("MISS");
-        proxy::relay_settled(resp, meta, st, r.estimated_tokens, out_ctx(&state, &mut r)).await
+        // 폴백이 일어났다면 1순위가 아닌 모델의 응답이므로 적재하지 않는다.
+        let cache_write = cache_write.filter(|_| r.routing.fallback_attempts == 0);
+        let meta = r.meta(status);
+        proxy::relay_settled(resp, meta, st, r.estimated_tokens, out_ctx(&state, &mut r), cache_write).await
     }
     .await;
     res.map_err(|e| rejected(&mut obs, e))
+}
+
+/// 캐시 적중 응답. 쿼터는 토큰을 환불하고 `requests`·`cache_hits`만 집계한다.
+async fn cache_hit(r: &Routed, mut st: Settlement, entry: Entry, tier: Tier) -> Response {
+    let mut meta = r.meta(tier.status());
+    meta.pool = "cache".into();
+    st.cache_hit = true;
+    st.usage = None;
+    st.observe(200, tier.status());
+    st.finish().await;
+    let mut out = match entry.kind {
+        Kind::Json => {
+            let mut o = Response::new(Body::from(entry.body));
+            o.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            o
+        }
+        Kind::Sse => {
+            let chunks = cache_record::replay_chunks(&entry.body);
+            let mut o = Response::new(Body::from_stream(futures::stream::iter(
+                chunks.into_iter().map(Ok::<_, std::io::Error>),
+            )));
+            o.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+            o
+        }
+    };
+    proxy::apply_meta(out.headers_mut(), &meta);
+    out
 }
 
 pub async fn audio_transcriptions(
@@ -460,7 +522,7 @@ pub async fn audio_transcriptions(
         })
         .await?;
         let meta = r.meta("BYPASS");
-        proxy::relay_settled(resp, meta, st, r.estimated_tokens, out_ctx(&state, &mut r)).await
+        proxy::relay_settled(resp, meta, st, r.estimated_tokens, out_ctx(&state, &mut r), None).await
     }
     .await;
     res.map_err(|e| rejected(&mut obs, e))

@@ -33,6 +33,9 @@ pub struct GatewayConfig {
     /// 감사 로그(NDJSON) 출력 경로. `-`는 stdout. 생략하면 기록하지 않는다.
     #[serde(default)]
     pub audit_log: Option<String>,
+    /// Exact 캐시(L1 `moka` + `valkey_url`이 있으면 L2). 생략하면 캐시를 쓰지 않는다.
+    #[serde(default)]
+    pub cache: Option<crate::cache::CacheSettings>,
     /// 프롬프트 인젝션 ONNX 분류기(`ml-onnx` feature 빌드 필요). 생략하면 정규식 가드레일만 쓴다.
     #[serde(default)]
     pub guardrail_ml: Option<MlSettings>,

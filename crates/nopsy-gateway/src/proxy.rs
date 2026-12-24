@@ -9,6 +9,7 @@ use nopsy_common::{GuardrailAction, OutputGuard, Usage};
 use serde_json::Value;
 
 use crate::audit::SharedAction;
+use crate::cache::record::CacheWrite;
 use crate::error::ApiError;
 use crate::guardrail::{self, sse};
 use crate::metrics::Metrics;
@@ -165,6 +166,7 @@ pub async fn relay_settled(
     mut st: Settlement,
     estimated: u64,
     out: Option<OutputCtx>,
+    cache: Option<CacheWrite>,
 ) -> Result<Response, ApiError> {
     let status = resp.status();
     let ct = resp
@@ -183,20 +185,28 @@ pub async fn relay_settled(
     }
     if is_sse(&resp) {
         let parts = head(status.as_u16(), ct, &meta);
-        let body = match out {
+        let action = SharedAction::default();
+        let upstream = match out {
             Some(o) => {
-                let guarded = sse::guard_stream(resp.bytes_stream(), o.guard, move |a| {
-                    o.metrics.guardrail_action("output", a.as_str());
-                    o.action.merge(a);
-                });
-                Body::from_stream(tap(guarded, st, estimated))
+                let a = action.clone();
+                sse::guard_stream(resp.bytes_stream(), o.guard, move |x| {
+                    o.metrics.guardrail_action("output", x.as_str());
+                    o.action.merge(x);
+                    a.merge(x);
+                })
+                .boxed()
             }
-            None => Body::from_stream(tap(resp.bytes_stream(), st, estimated)),
+            None => resp.bytes_stream().boxed(),
+        };
+        let body = match cache {
+            Some(c) => Body::from_stream(tap(c.record_stream(upstream, action), st, estimated)),
+            None => Body::from_stream(tap(upstream, st, estimated)),
         };
         return Ok(Response::from_parts(parts, body));
     }
     let mut bytes = resp.bytes().await.map_err(upstream_error)?;
     st.usage = Some(usage_from_body(&bytes, estimated));
+    let mut output = GuardrailAction::Allow;
     if let Some(o) = out
         && let Ok(mut v) = serde_json::from_slice::<Value>(&bytes)
     {
@@ -204,6 +214,7 @@ pub async fn relay_settled(
         o.metrics.guardrail_action("output", action.as_str());
         o.action.merge(action);
         meta.guardrail = meta.guardrail.merge(action);
+        output = action;
         if action == GuardrailAction::Blocked {
             st.finish().await;
             let mut r = axum::response::IntoResponse::into_response(blocked_error());
@@ -212,6 +223,9 @@ pub async fn relay_settled(
         }
         // 복원(Allow)도 본문을 바꾸므로 가드가 있으면 항상 다시 직렬화한다.
         bytes = Bytes::from(serde_json::to_vec(&v).unwrap_or_default());
+    }
+    if let Some(c) = cache {
+        c.store_json(&bytes, output);
     }
     st.finish().await;
     Ok(Response::from_parts(

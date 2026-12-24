@@ -21,6 +21,7 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 | `error` | `ApiError` → OpenAI 형식 오류 JSON(`error.type/code/message`) |
 | `handlers` | 5개 경로 핸들러. 인증 → 파싱 → `ModelRouter` → 태스크·모달리티 검사 → 가드레일 → 엔드포인트 선택 → 프록시 |
 | `proxy` | 업스트림 호출·SSE 중계, 응답 헤더(`x-nopsy-*`) 부착. 출력 가드(`OutputCtx`)가 있으면 비스트리밍은 본문 검사 후 헤더 확정, SSE는 `guard_stream` → `tap` 순으로 감싼다 |
+| `cache` | M4.1 Exact 캐시. `policy`(BYPASS 판정·`namespace_hash`·키 정규화) · `store`(`TieredCache`: L1 `moka` + L2 `CacheStore`[`ValkeyCache`/`MemoryCache`]) · `record`(비스트리밍 JSON·SSE 기록기: 정상 완결·크기·출력 가드 `ALLOW` 확인 후 적재, SSE 리플레이). 조회는 `admit` 뒤, 적재는 `relay_settled`에서 한다 |
 | `audit` | `AuditRecord`(ID·열거형·수치·스캐너 이름만, 원문·시크릿·이미지 없음)와 `AuditSink`(`WriterAudit` NDJSON stdout/파일, `MemoryAudit`). `AuditCtx`는 `prepare`에서 `Obs`에 붙고 요청 종료(정상·거절·끊김) 시 `Obs::record`가 한 번 기록한다. 출력 판정은 `SharedAction`(최댓값 병합)으로 응답 경로에서 전달 |
 | `media` | M3.3 미디어 검증(아래 §미디어). `header`(PNG/JPEG/WebP 해상도) · `ssrf`(차단 대역·`HttpsFetcher`) · `audio`(확장자+매직바이트) · `validate_images` |
 | `guardrail` | M3.1 가드레일(아래 §가드레일). `patterns`(패턴 표·검증기) · `scanner`(후보 탐색 + DFA liveness) · `filter`(`ScanFilter`, Hold-back) · `vault` · `fields`(검사 대상 필드 방문자) · `sse`(`SseGuard`/`guard_stream`) · `Guardrail`(엔진) |
@@ -46,6 +47,13 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 - **헤더 규칙**: 비스트리밍은 본문 검사 후 `x-nopsy-guardrail-action`에 입력·출력 판정을 병합한다(출력 `BLOCKED` → `400 output_policy_violation` + `BLOCKED` 헤더). SSE는 헤더가 먼저 나가므로 입력 판정만 반영하고 출력 판정은 `nopsy_guardrail_actions_total{stage="output"}`와(M3.2) `AuditRecord`에 기록한다.
 - **캐시**: 입력이 `REDACTED`면 캐시 저장·조회를 우회해야 한다(M4에서 `cache_status = BYPASS`로 강제).
 
+## Exact 캐시 (M4.1)
+
+- **순서**: `prepare`(라우팅·가드레일) → `admit`(쿼터) → `cache::policy::decide` → 적중이면 `cache_hit`(토큰 환불, `requests`·`cache_hits`만 집계, 풀 `cache`) / 미적중이면 업스트림 호출. 판정은 캐시 미설정이어도 수행해 헤더에 `MISS`(대상) 또는 `BYPASS`(비대상)를 반영한다.
+- **적재**: `relay_settled`가 `CacheWrite`를 받아 비스트리밍은 응답 직렬화 직후, SSE는 `record_stream`이 스트림 정상 종료 시점에(클라이언트가 끊으면 적재 없음) 아래 조건을 모두 만족할 때만 저장한다 — 출력 가드 `ALLOW`, `chat`의 모든 choice `finish_reason == "stop"`(SSE는 `[DONE]`·오류 이벤트 없음 포함), 크기 ≤ `max_cacheable_response_bytes`, 폴백 없음. L1 적재는 동기, L2는 백그라운드 태스크다.
+- **키/우회 규칙**은 ARCHITECTURE §3.3이 단일 출처다(`policy.rs` 단위 테스트가 규칙을 고정). Ollama 경로·`rerank`·STT·멀티모달은 항상 `BYPASS`.
+- **알려진 한계**: 입력 가드레일 `REDACTED`는 키 계산 전에 우회되므로 PII가 포함된 요청은 어떤 계층에도 남지 않는다. 캐시 적중은 출력 가드를 다시 거치지 않는다(적재 시 `ALLOW`만 저장하므로 불필요).
+
 ## ML 분류기와 감사 로그 (M3.2)
 
 - **예산**: `guardrail::classifier::MlGuard` — 유한 스레드풀(`threads`) + 유한 대기열(`queue`, `try_send` 실패 = 포화) + `timeout`(대기열+추론). 포화·타임아웃·오류는 `fail_closed`(기본)면 차단, `fail_open`이면 통과하며 사유가 `triggered_scanners`(`ml_saturated`·`ml_timeout`·`ml_error`·`ml_injection`)에 남는다. 정규식 검사가 이미 `BLOCKED`면 ML은 호출하지 않는다. 분류 입력은 가명화 후 텍스트 필드를 합친 것(앞·뒤 4096자로 절단).
@@ -62,6 +70,7 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 
 ```bash
 cargo test -p nopsy-gateway                 # 단위 + Mock vllm 통합 테스트 (외부 데몬 불필요)
+cargo test -p nopsy-gateway --test cache         # M4.1 Exact 캐시 통합 테스트 (L2 Valkey 케이스는 --ignored)
 cargo test -p nopsy-gateway --features ml-onnx   # ONNX 분류기 포함 빌드(실모델 테스트는 --ignored + NOPSY_TEST_ONNX_MODEL 등)
 NOPSY_TEST_VALKEY_URL=redis://127.0.0.1:6390 cargo test -p nopsy-gateway -- --ignored   # Valkey 통합 (docker-compose.test.yml)
 cargo run -p nopsy-gateway -- --config gateway.yaml
@@ -83,6 +92,13 @@ health_routing: true                  # true면 Valkey의 telemetry 스냅샷으
 endpoints:                            # health_routing: false일 때만 쓰는 정적 라우팅
   exaone: ["http://vllm-exaone:8000"]
 allowed_image_hosts: [img.corp.example]   # 선택. 원격 이미지 https 허용 호스트(기본: 인라인 data: 만)
+cache:                                # 선택. 생략하면 캐시 비활성(항상 MISS/BYPASS 판정만 헤더에 반영)
+  l1_max_bytes: 67108864              # 기본 64 MiB
+  l1_ttl_secs: 300
+  l2_ttl_secs: 3600                   # valkey_url이 있을 때만 L2 사용
+  max_cacheable_response_bytes: 262144
+  cache_max_temperature: 0.0
+  guard_policy_version: v1
 audit_log: /var/log/nopsy/audit.ndjson    # 선택. "-"는 stdout
 guardrail_ml:                         # 선택. `--features ml-onnx` 빌드 필요
   onnxruntime_lib: /usr/lib/libonnxruntime.so
