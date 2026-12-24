@@ -21,7 +21,7 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 | `error` | `ApiError` → OpenAI 형식 오류 JSON(`error.type/code/message`) |
 | `handlers` | 5개 경로 핸들러. 인증 → 파싱 → `ModelRouter` → 태스크·모달리티 검사 → 가드레일 → 엔드포인트 선택 → 프록시 |
 | `proxy` | 업스트림 호출·SSE 중계, 응답 헤더(`x-nopsy-*`) 부착. 출력 가드(`OutputCtx`)가 있으면 비스트리밍은 본문 검사 후 헤더 확정, SSE는 `guard_stream` → `tap` 순으로 감싼다 |
-| `cache` | M4.1 Exact 캐시. `policy`(BYPASS 판정·`namespace_hash`·키 정규화) · `store`(`TieredCache`: L1 `moka` + L2 `CacheStore`[`ValkeyCache`/`MemoryCache`]) · `record`(비스트리밍 JSON·SSE 기록기: 정상 완결·크기·출력 가드 `ALLOW` 확인 후 적재, SSE 리플레이). 조회는 `admit` 뒤, 적재는 `relay_settled`에서 한다 |
+| `cache` | M4.1 Exact 캐시 + M4.2 L3(`semantic`: `InMemoryVectorStore` 평면 코사인·`SemanticCache`·`onnx_embed`[`ml-onnx`]). `policy`(BYPASS 판정·`namespace_hash`·키 정규화) · `store`(`TieredCache`: L1 `moka` + L2 `CacheStore`[`ValkeyCache`/`MemoryCache`]) · `record`(비스트리밍 JSON·SSE 기록기: 정상 완결·크기·출력 가드 `ALLOW` 확인 후 적재, SSE 리플레이). 조회는 `admit` 뒤, 적재는 `relay_settled`에서 한다 |
 | `audit` | `AuditRecord`(ID·열거형·수치·스캐너 이름만, 원문·시크릿·이미지 없음)와 `AuditSink`(`WriterAudit` NDJSON stdout/파일, `MemoryAudit`). `AuditCtx`는 `prepare`에서 `Obs`에 붙고 요청 종료(정상·거절·끊김) 시 `Obs::record`가 한 번 기록한다. 출력 판정은 `SharedAction`(최댓값 병합)으로 응답 경로에서 전달 |
 | `media` | M3.3 미디어 검증(아래 §미디어). `header`(PNG/JPEG/WebP 해상도) · `ssrf`(차단 대역·`HttpsFetcher`) · `audio`(확장자+매직바이트) · `validate_images` |
 | `guardrail` | M3.1 가드레일(아래 §가드레일). `patterns`(패턴 표·검증기) · `scanner`(후보 탐색 + DFA liveness) · `filter`(`ScanFilter`, Hold-back) · `vault` · `fields`(검사 대상 필드 방문자) · `sse`(`SseGuard`/`guard_stream`) · `Guardrail`(엔진) |
@@ -54,6 +54,12 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 - **키/우회 규칙**은 ARCHITECTURE §3.3이 단일 출처다(`policy.rs` 단위 테스트가 규칙을 고정). Ollama 경로·`rerank`·STT·멀티모달은 항상 `BYPASS`.
 - **알려진 한계**: 입력 가드레일 `REDACTED`는 키 계산 전에 우회되므로 PII가 포함된 요청은 어떤 계층에도 남지 않는다. 캐시 적중은 출력 가드를 다시 거치지 않는다(적재 시 `ALLOW`만 저장하므로 불필요).
 
+## L3 시맨틱 캐시 (M4.2)
+
+- **조회**: Exact(L1·L2) 미적중 후, `policy`가 만든 `SemanticQuery`(키에서 활성 + 텍스트 싱글턴 `chat`)가 있을 때만 `SemanticCache::lookup` → 임베딩(`embed_timeout_ms` 예산, 실패·초과 = Miss) → `VectorStore::search`(ns·만료·임계값) → blob 조회. blob이 없으면(Valkey TTL 만료) Miss 처리하고 stale 벡터 엔트리를 백그라운드에서 `delete`한다.
+- **적재**: Exact 적재 조건을 통과한 응답만(`CacheWrite::put`) blob(`nopsy:cache:blob:<sha>`, `l3_ttl_secs`) + 벡터를 백그라운드로 저장하며, 조회 때 계산한 임베딩을 재사용한다.
+- **구현체**: `VectorStore` 기본 구현은 프로세스 내 평면 검색(레플리카 간 벡터 비공유; ROADMAP §3 잠정 결정). 임베딩은 `OrtEmbedder`(마스크 평균 풀링 + L2 정규화). 실모델 검증은 `NOPSY_TEST_EMBED_MODEL`·`NOPSY_TEST_EMBED_TOKENIZER`·`ORT_DYLIB_PATH`로 `--ignored` 실행.
+
 ## ML 분류기와 감사 로그 (M3.2)
 
 - **예산**: `guardrail::classifier::MlGuard` — 유한 스레드풀(`threads`) + 유한 대기열(`queue`, `try_send` 실패 = 포화) + `timeout`(대기열+추론). 포화·타임아웃·오류는 `fail_closed`(기본)면 차단, `fail_open`이면 통과하며 사유가 `triggered_scanners`(`ml_saturated`·`ml_timeout`·`ml_error`·`ml_injection`)에 남는다. 정규식 검사가 이미 `BLOCKED`면 ML은 호출하지 않는다. 분류 입력은 가명화 후 텍스트 필드를 합친 것(앞·뒤 4096자로 절단).
@@ -70,7 +76,7 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 
 ```bash
 cargo test -p nopsy-gateway                 # 단위 + Mock vllm 통합 테스트 (외부 데몬 불필요)
-cargo test -p nopsy-gateway --test cache         # M4.1 Exact 캐시 통합 테스트 (L2 Valkey 케이스는 --ignored)
+cargo test -p nopsy-gateway --test cache --test cache_l3   # M4 캐시 통합 테스트 (L2 Valkey 케이스는 --ignored)
 cargo test -p nopsy-gateway --features ml-onnx   # ONNX 분류기 포함 빌드(실모델 테스트는 --ignored + NOPSY_TEST_ONNX_MODEL 등)
 NOPSY_TEST_VALKEY_URL=redis://127.0.0.1:6390 cargo test -p nopsy-gateway -- --ignored   # Valkey 통합 (docker-compose.test.yml)
 cargo run -p nopsy-gateway -- --config gateway.yaml
@@ -99,6 +105,12 @@ cache:                                # 선택. 생략하면 캐시 비활성(�
   max_cacheable_response_bytes: 262144
   cache_max_temperature: 0.0
   guard_policy_version: v1
+  semantic:                           # 선택. L3 시맨틱 캐시(`ml-onnx` 빌드 + valkey_url 필요)
+    onnxruntime_lib: /usr/lib/libonnxruntime.so
+    model_path: /models/e5-small-int8.onnx
+    tokenizer_path: /models/e5-tokenizer.json
+    query_prefix: "query: "           # E5 계열
+    similarity_threshold: 0.94        # 기본값들: l3_ttl_secs 3600, max_entries 10000, embed_timeout_ms 100
 audit_log: /var/log/nopsy/audit.ndjson    # 선택. "-"는 stdout
 guardrail_ml:                         # 선택. `--features ml-onnx` 빌드 필요
   onnxruntime_lib: /usr/lib/libonnxruntime.so

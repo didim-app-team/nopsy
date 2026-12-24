@@ -3,6 +3,7 @@ use std::sync::Arc;
 use nopsy_common::{EndpointRouter, GuardrailEngine, KeyStore, ModelRouter, QuotaLimiter, TokenEstimator};
 
 use crate::audit::{AuditSink, NoopAudit};
+use crate::cache::semantic::SemanticCache;
 use crate::cache::store::TieredCache;
 use crate::estimator::ApproxTokenEstimator;
 use crate::media::MediaPolicy;
@@ -27,6 +28,8 @@ pub struct AppState {
     pub media: Arc<MediaPolicy>,
     /// M4.1 Exact 캐시. `None`이면 조회·적재 없이 판정(MISS/BYPASS)만 헤더에 반영한다.
     pub cache: Option<Arc<TieredCache>>,
+    /// M4.2 L3 시맨틱 캐시(`cache`가 있을 때만 쓰인다).
+    pub semantic: Option<Arc<SemanticCache>>,
     pub max_audio_upload_bytes: usize,
     pub max_json_body_bytes: usize,
     /// 내부 Ollama 리스너 전용: 무인증 요청을 이 `key_id`로 매핑한다.
@@ -52,6 +55,7 @@ impl AppState {
             audit: Arc::new(NoopAudit),
             media: Arc::new(MediaPolicy::default()),
             cache: None,
+            semantic: None,
             max_audio_upload_bytes: DEFAULT_MAX_AUDIO_UPLOAD_BYTES,
             max_json_body_bytes: DEFAULT_MAX_JSON_BODY_BYTES,
             default_key_id: None,
@@ -70,6 +74,11 @@ impl AppState {
 
     pub fn with_cache(mut self, cache: Arc<TieredCache>) -> Self {
         self.cache = Some(cache);
+        self
+    }
+
+    pub fn with_semantic(mut self, semantic: Arc<SemanticCache>) -> Self {
+        self.semantic = Some(semantic);
         self
     }
 

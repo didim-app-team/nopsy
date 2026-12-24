@@ -11,6 +11,15 @@ use super::CacheSettings;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub key: String,
+    /// L3 시맨틱 조회 대상이면 질의 정보.
+    pub semantic: Option<SemanticQuery>,
+}
+
+/// L3 조회용 질의: `ns`(= SHA256(exact 네임스페이스 || 샘플링 파라미터 || stream))로 격리하고 `text`를 임베딩한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticQuery {
+    pub ns: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,6 +155,29 @@ fn no_cache_header(headers: &HeaderMap) -> bool {
     })
 }
 
+/// L3 적용 범위(ARCHITECTURE §3.3): 활성 키의 텍스트 전용 싱글턴 `chat`(`tool_choice` 없음/`none`).
+fn semantic_query(ctx: &Ctx, msgs: &[Value], ns: &str, params: &str, stream: &[u8]) -> Option<SemanticQuery> {
+    if !ctx.key.semantic_cache_enabled {
+        return None;
+    }
+    if !ctx.body.get("tool_choice").is_none_or(|t| t.is_null() || t == "none") {
+        return None;
+    }
+    let mut user = None;
+    for m in msgs {
+        match m["role"].as_str()? {
+            "system" | "developer" => {}
+            "user" if user.is_none() => user = Some(m["content"].as_str()?.to_string()),
+            _ => return None,
+        }
+    }
+    let text = user.filter(|t| !t.is_empty())?;
+    Some(SemanticQuery {
+        ns: sha_hex(&[ns.as_bytes(), params.as_bytes(), stream]),
+        text,
+    })
+}
+
 pub fn decide(ctx: &Ctx) -> Decision {
     use Decision::Bypass;
     if ctx.req.protocol != Protocol::OpenAiChat && ctx.req.protocol != Protocol::OpenAiEmbeddings {
@@ -166,6 +198,7 @@ pub fn decide(ctx: &Ctx) -> Decision {
     if ctx.fallback_hops > 0 {
         return Bypass("fallback");
     }
+    let mut semantic = None;
     let key = match ctx.req.task {
         Task::Chat => {
             // 미지정은 서버 기본값(비결정)으로 본다.
@@ -191,10 +224,13 @@ pub fn decide(ctx: &Ctx) -> Decision {
                         .collect()
                 })
                 .unwrap_or_default();
+            let params_json = Value::Object(params).to_string();
+            let stream_tag: &[u8] = if ctx.req.stream { b"stream" } else { b"plain" };
+            semantic = semantic_query(ctx, &msgs, &ns, &params_json, stream_tag);
             let digest = sha_hex(&[
                 Value::Array(msgs).to_string().as_bytes(),
-                Value::Object(params).to_string().as_bytes(),
-                if ctx.req.stream { b"stream" } else { b"plain" },
+                params_json.as_bytes(),
+                stream_tag,
             ]);
             format!("nopsy:cache:v1:{ns}:{digest}")
         }
@@ -217,7 +253,7 @@ pub fn decide(ctx: &Ctx) -> Decision {
             format!("nopsy:cache:v1:{ns}:{digest}")
         }
     };
-    Decision::Eligible(Plan { key })
+    Decision::Eligible(Plan { key, semantic })
 }
 
 #[cfg(test)]
@@ -423,6 +459,74 @@ mod tests {
         assert_ne!(ns(&t.key()), ns(&base));
         // 태스크 격리: chat 네임스페이스와 embedding 네임스페이스는 다르다.
         assert_ne!(ns(&T::embed(json!("hi")).key()), ns(&base));
+    }
+
+    fn semantic(t: &T) -> Option<SemanticQuery> {
+        match t.decide() {
+            Decision::Eligible(p) => p.semantic,
+            Decision::Bypass(r) => panic!("bypass: {r}"),
+        }
+    }
+
+    #[test]
+    fn semantic_query_only_for_enabled_text_singleton_chat() {
+        let mut t = T::chat();
+        assert_eq!(semantic(&t), None, "키에서 비활성");
+        t.key.semantic_cache_enabled = true;
+        let q = semantic(&t).expect("싱글턴 + 활성");
+        assert_eq!(q.text, "hi");
+
+        // 질의 텍스트가 달라도 네임스페이스(ns)는 같고, 샘플링·stream·system이 다르면 달라진다.
+        let mut t2 = T::chat();
+        t2.key.semantic_cache_enabled = true;
+        t2.body["messages"][1]["content"] = json!("hello there");
+        assert_eq!(semantic(&t2).unwrap().ns, q.ns);
+        for f in [
+            |t: &mut T| t.body["max_tokens"] = json!(5),
+            |t: &mut T| t.req.stream = true,
+            |t: &mut T| t.body["messages"][0]["content"] = json!("other"),
+            |t: &mut T| t.req.model = "alias2".into(),
+            |t: &mut T| t.key.tenant_id = "other".into(),
+        ] {
+            let mut t3 = T::chat();
+            t3.key.semantic_cache_enabled = true;
+            f(&mut t3);
+            assert_ne!(semantic(&t3).unwrap().ns, q.ns);
+        }
+
+        let off = |mut t: T, f: fn(&mut T)| {
+            t.key.semantic_cache_enabled = true;
+            f(&mut t);
+            semantic(&t)
+        };
+        assert_eq!(
+            off(T::chat(), |t| t.body["messages"] = json!([
+            {"role":"user","content":"a"},{"role":"assistant","content":"b"},{"role":"user","content":"c"}])),
+            None
+        );
+        assert_eq!(
+            off(T::chat(), |t| t.body["messages"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"tool","content":"x"}))),
+            None
+        );
+        assert_eq!(off(T::chat(), |t| t.body["tool_choice"] = json!("auto")), None);
+        assert!(off(T::chat(), |t| t.body["tool_choice"] = json!("none")).is_some());
+        assert_eq!(
+            off(T::chat(), |t| t.body["messages"][1]["content"] = json!([
+            {"type":"text","text":"a"},{"type":"text","text":"b"}])),
+            None,
+            "멀티 파트는 보수적으로 제외"
+        );
+        assert!(
+            off(T::chat(), |t| t.body["messages"][1]["content"] =
+                json!([{"type":"text","text":"a"}]))
+            .is_some()
+        );
+        let mut e = T::embed(json!("x"));
+        e.key.semantic_cache_enabled = true;
+        assert_eq!(semantic(&e), None, "embedding은 L3 대상 아님");
     }
 
     #[test]

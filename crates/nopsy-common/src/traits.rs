@@ -231,6 +231,34 @@ pub trait CacheStore: Send + Sync {
     async fn put(&self, key: &str, value: Bytes, ttl_secs: u64);
 }
 
+// ---------- L3 시맨틱 캐시 (ARCHITECTURE.md §3.3) ----------
+
+/// L3 벡터 엔트리(응답 본문은 `response_ref`가 가리키는 `CacheStore`에 있다).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorEntry {
+    pub namespace_hash: String,
+    pub model_alias: String,
+    pub created_at_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    pub response_ref: String,
+    pub embedding: Vec<f32>,
+}
+
+/// 코사인 유사도 기반 근접 검색 저장소. 구현체는 벤치마크로 교체할 수 있다(ROADMAP §3).
+#[async_trait]
+pub trait VectorStore: Send + Sync {
+    async fn upsert(&self, entry: VectorEntry);
+    /// `namespace_hash` 일치 + `expires_at_unix_ms > now_ms` + 유사도 `>= min_similarity` 중 가장 유사한 `response_ref`.
+    async fn search(&self, namespace_hash: &str, query: &[f32], min_similarity: f32, now_ms: u64) -> Option<String>;
+    /// `response_ref`를 가진 엔트리를 모두 제거한다(만료 본문 정리).
+    async fn delete(&self, response_ref: &str);
+}
+
+#[async_trait]
+pub trait Embedder: Send + Sync {
+    async fn embed(&self, text: &str) -> Result<Vec<f32>, String>;
+}
+
 /// 항상 `Allow`하는 가드레일 (M3 이전 기본값).
 pub struct AllowAllGuardrail;
 

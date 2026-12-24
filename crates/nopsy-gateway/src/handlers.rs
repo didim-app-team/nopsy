@@ -17,7 +17,9 @@ use serde_json::{Map, Value, json};
 
 use crate::audit::{AuditCtx, SharedAction};
 use crate::cache::policy::{self, Decision};
+use crate::cache::record::SemanticWrite;
 use crate::cache::record::{self as cache_record, CacheWrite};
+use crate::cache::semantic::Lookup;
 use crate::cache::store::{Entry, Kind, Tier};
 use crate::error::ApiError;
 use crate::guardrail;
@@ -393,10 +395,25 @@ async fn json_endpoint(
                     if let Some((entry, tier)) = cache.get(&plan.key).await {
                         return Ok(cache_hit(&r, st, entry, tier).await);
                     }
+                    let mut semantic_write = None;
+                    if let (Some(sem), Some(q)) = (&state.semantic, &plan.semantic) {
+                        match sem.lookup(q).await {
+                            Lookup::Hit(entry) => return Ok(cache_hit(&r, st, entry, Tier::L3).await),
+                            Lookup::Miss(embedding) => {
+                                semantic_write = embedding.map(|embedding| SemanticWrite {
+                                    cache: sem.clone(),
+                                    ns: q.ns.clone(),
+                                    model_alias: r.req.model.clone(),
+                                    embedding,
+                                });
+                            }
+                        }
+                    }
                     cache_write = Some(CacheWrite {
                         cache: cache.clone(),
                         key: plan.key,
                         task,
+                        semantic: semantic_write,
                     });
                 }
             }

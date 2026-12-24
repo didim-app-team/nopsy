@@ -49,6 +49,7 @@ impl Entry {
 pub enum Tier {
     L1,
     L2,
+    L3,
 }
 
 impl Tier {
@@ -56,6 +57,7 @@ impl Tier {
         match self {
             Tier::L1 => "HIT_L1",
             Tier::L2 => "HIT_L2",
+            Tier::L3 => "HIT_L3",
         }
     }
 }

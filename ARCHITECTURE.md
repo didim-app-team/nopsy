@@ -108,7 +108,11 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
   - `embedding` (텍스트 전용): `nopsy:cache:v1:{namespace_hash}:{SHA256(normalized_inputs || encoding_format || dimensions)}` (`normalized_inputs`: `input`을 항상 배열로 만들고 각 문자열의 앞뒤 공백을 제거, `encoding_format` 기본 `float`)
   - `guard_policy_version`은 `{key.guard_policy_id}@{cache.guard_policy_version}`이다. 가드레일 규칙을 바꾸면 설정의 버전을 올려 기존 항목을 무효화한다.
   - L1은 응답 바이트 가중치 상한·TTL, L2는 TTL(`SET EX`)을 쓴다. L2 적중은 L1에 승격한다. 저장 값은 1바이트 종류 태그(`J`=JSON, `S`=SSE) + 응답 본문이다. L2 장애는 Miss로 취급하고 요청을 막지 않는다.
-- **L3 (`VectorStore` trait) Semantic Entry 및 만료 처리**: 구현체(Valkey Search / pgvector / 프로세스 내 HNSW / Qdrant)는 M4 착수 전 벤치마크로 확정한다([ROADMAP.md](ROADMAP.md) §3). 어떤 구현체든 아래 계약을 만족해야 한다.
+- **L3 (`VectorStore` trait) Semantic Entry 및 만료 처리**: 구현체(Valkey Search / pgvector / 프로세스 내 HNSW / Qdrant)는 벤치마크로 확정한다([ROADMAP.md](ROADMAP.md) §3). M4.2의 **잠정 구현체는 프로세스 내 평면(brute-force) 코사인 검색**이며(외부 서비스 없음·레플리카 간 벡터 비공유, 응답 본문은 Valkey로 공유), trait 경계 덕분에 확정 후 교체한다. 어떤 구현체든 아래 계약을 만족해야 한다.
+  - **적용 범위**: 키의 `semantic_cache_enabled == true`, `chat`, 역할이 `system`/`developer`/`user`뿐이고 `user`가 정확히 1개인 텍스트 전용 싱글턴, `tool_choice`가 없거나 `none`, 그리고 L1·L2 Exact 판정이 `Eligible`이며 L1·L2가 미적중일 때만 조회한다. 질의 텍스트는 그 `user` 메시지(정규화)이며 `system`·`tools`는 네임스페이스가 구분한다.
+  - **L3 네임스페이스**: 벡터 필터의 `namespace_hash`는 `SHA256(exact_namespace_hash || canonical_sampling_params || stream)`이다. 샘플링·`max_tokens`·`response_format`·`stream`이 다른 요청의 응답을 재사용하면 계약이 깨지므로 Exact 키보다 느슨한 것은 질의 텍스트(임베딩 유사도)뿐이다.
+  - **예산·장애**: 임베딩은 `embed_timeout_ms`(기본 `100`) 안에 끝나야 하며 초과·오류는 L3 Miss로 처리하고 요청은 계속 진행한다(`MISS`). 적중 시 `x-nopsy-cache-status: HIT_L3`, 쿼터는 Exact 적중과 동일하게 환불·집계한다.
+  - **적재**: Exact 적재 조건(§위)을 통과한 응답만 본문 blob(`nopsy:cache:blob:<sha>`, L2 `CacheStore`, TTL `l3_ttl_secs`)과 벡터 엔트리(`expires_at = now + l3_ttl_secs`)로 저장한다. 조회 시 재사용한 임베딩을 그대로 쓴다.
   - 조회 시 필수 필터: `namespace_hash == <hash>` AND `expires_at_unix_ms > <now>` 조건 하에 `cosine_similarity >= similarity_threshold` (기본 `0.94`).
   - `response_valkey_ref` 본문 조회 시 Valkey TTL 만료로 키가 없으면 Miss로 처리하고 비동기 백그라운드 태스크로 해당 벡터 엔트리를 삭제(Lazy Eviction)한다. 구현체가 키 단위 TTL을 네이티브로 지원하면 이 정리 경로는 생략할 수 있다.
 

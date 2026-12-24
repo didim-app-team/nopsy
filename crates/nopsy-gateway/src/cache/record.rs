@@ -8,6 +8,7 @@ use futures::{Stream, StreamExt};
 use nopsy_common::{GuardrailAction, Task};
 use serde_json::Value;
 
+use super::semantic::SemanticCache;
 use super::store::{Entry, Kind, TieredCache};
 use crate::audit::SharedAction;
 
@@ -17,6 +18,16 @@ pub struct CacheWrite {
     pub cache: Arc<TieredCache>,
     pub key: String,
     pub task: Task,
+    /// L3 적재 정보(조회 때 계산한 임베딩 재사용).
+    pub semantic: Option<SemanticWrite>,
+}
+
+#[derive(Clone)]
+pub struct SemanticWrite {
+    pub cache: Arc<SemanticCache>,
+    pub ns: String,
+    pub model_alias: String,
+    pub embedding: Vec<f32>,
 }
 
 /// 비스트리밍 본문이 적재 조건을 만족하는가: `chat`은 모든 choice가 `finish_reason == "stop"`, `embedding`은 `data` 존재.
@@ -73,16 +84,21 @@ impl CacheWrite {
         self.cache.settings.max_cacheable_response_bytes
     }
 
+    fn put(&self, entry: Entry) {
+        self.cache.store(self.key.clone(), &entry);
+        if let Some(s) = &self.semantic {
+            s.cache
+                .spawn_store(s.ns.clone(), s.model_alias.clone(), s.embedding.clone(), &entry);
+        }
+    }
+
     /// 비스트리밍 응답을 조건 충족 시 적재한다.
     pub fn store_json(&self, body: &Bytes, output: GuardrailAction) {
         if output == GuardrailAction::Allow && body.len() <= self.max() && json_storable(self.task, body) {
-            self.cache.store(
-                self.key.clone(),
-                &Entry {
-                    kind: Kind::Json,
-                    body: body.clone(),
-                },
-            );
+            self.put(Entry {
+                kind: Kind::Json,
+                body: body.clone(),
+            });
         }
     }
 
@@ -103,13 +119,10 @@ impl CacheWrite {
         let tail = futures::stream::once(async move {
             let r = r2.lock().unwrap();
             if !r.over && !r.failed && output.get() == GuardrailAction::Allow && sse_storable(&r.buf) {
-                self.cache.store(
-                    self.key.clone(),
-                    &Entry {
-                        kind: Kind::Sse,
-                        body: Bytes::from(r.buf.clone()),
-                    },
-                );
+                self.put(Entry {
+                    kind: Kind::Sse,
+                    body: Bytes::from(r.buf.clone()),
+                });
             }
         })
         .filter_map(|()| async { None::<reqwest::Result<Bytes>> });

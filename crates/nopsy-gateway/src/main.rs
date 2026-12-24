@@ -87,6 +87,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             None => None,
         };
         tracing::info!(l2 = l2.is_some(), "exact cache enabled");
+        if let Some(sem) = &settings.semantic {
+            let blobs = l2
+                .clone()
+                .ok_or("cache.semantic requires valkey_url (response blobs live in Valkey)")?;
+            state = state.with_semantic(nopsy_gateway::cache::semantic::from_config(
+                sem,
+                blobs,
+                nopsy_gateway::quota::system_clock(),
+            )?);
+            tracing::info!("semantic (L3) cache enabled");
+        }
         state = state.with_cache(nopsy_gateway::cache::store::TieredCache::new(settings, l2));
     }
     if let Some(url) = &cfg.valkey_url {

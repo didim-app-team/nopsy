@@ -17,7 +17,7 @@
 | **M1** | 워크스페이스·CI 기반 구축 + 다중 태스크 어댑터(Chat/Embed/Rerank/STT·Ollama) + Virtual Key/쿼터/메트릭 | `nopsy-common`, `nopsy-gateway`, `README.md`, CI | 완료 |
 | **M2** | RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 태스크·모달리티 인식 모델 라우팅 | `nopsy-proto`, `nopsy-telemetry`, Valkey 헬스 연동 | 완료 |
 | **M3** | 2단계 스트리밍 가드레일 + 멀티모달 입력·SSRF 보안 가드 | `nopsy-gateway` 가드레일·미디어 검증 모듈 | 완료 |
-| **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 진행 중 (4.1 완료, 4.2 예정) |
+| **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 완료 |
 | **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 예정 |
 | **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 예정 |
 
@@ -80,6 +80,7 @@
 2. **L3 `VectorStore` 구현체 선정 (M4.2 착수 전)**:
    - 후보: `Valkey Search`(저장소 일원화·네이티브 TTL), `pgvector`(트랜잭션·SQL 필터, Postgres 도입 시), 프로세스 내 HNSW(`usearch` 등, 외부 의존성 없음·레플리카 간 비공유), `Qdrant`(대규모 확장 검증, 별도 서비스·TTL 수동 처리).
    - 평가 기준: 한국어 싱글턴 질의 적중률, p99 조회 지연, 레플리카 간 공유 여부, TTL/정리 비용, 추가 운영 서비스 수.
+   - **M4.2 잠정 결정**: 실측 벤치마크(모델·한국어 질의셋 필요)를 아직 수행하지 못해, trait(`VectorStore`) 경계 뒤에 외부 의존성이 없는 프로세스 내 평면 코사인 검색을 기본 구현으로 두었다(`max_entries` 상한·최신 우선 교체). 벤치마크 후 Valkey Search 등으로 교체할 수 있으며 그 전까지 레플리카 간 벡터는 공유되지 않는다.
 3. **분류기 기반 모델 라우팅 (Post-M5)**:
    - 난이도·의도 분류기(ONNX 또는 경량 LLM, `RouteLLM`·`plano` preference routing 방식)를 `ModelRouter` 구현체로 추가할지 여부. 착수 전 평가 데이터셋, 품질 회귀 측정 방법, 가드레일과 합산한 지연 예산을 먼저 정한다.
 4. **OpenAI `/v1/responses` 상태형 API 지원 (Post-M5)**:

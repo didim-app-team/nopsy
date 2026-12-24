@@ -1,7 +1,10 @@
 //! M4.1 L1(`moka`)·L2(`Valkey`) Exact 캐시. 설계: `DESIGN.md`, 계약: ARCHITECTURE.md §3.3.
 
+#[cfg(feature = "ml-onnx")]
+pub mod onnx_embed;
 pub mod policy;
 pub mod record;
+pub mod semantic;
 pub mod store;
 
 use serde::Deserialize;
@@ -37,6 +40,9 @@ pub struct CacheSettings {
     pub cache_max_temperature: f64,
     #[serde(default = "d_version")]
     pub guard_policy_version: String,
+    /// L3 시맨틱 캐시(선택). `ml-onnx` feature와 `valkey_url`이 필요하다.
+    #[serde(default)]
+    pub semantic: Option<semantic::SemanticConfig>,
 }
 
 impl Default for CacheSettings {
