@@ -1,0 +1,25 @@
+# 테스트 전용: Rebel100 + vllm + LMCache RDS(initContainer·nodeSelector·환경변수 검증).
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata:
+  name: rds-model
+  namespace: nopsy-serving
+spec:
+  servedModelName: rds-model
+  source: { hfId: org/rds-model }
+  task: chat
+  image: img:0.12.1
+  npu: { product: RBLN-CR13, devicesPerReplica: 2, samePcieRoot: true }
+  replicas: 1
+  engine:
+    modelImpl: vllm
+    maxModelLen: 8192
+    blockSize: 1024
+    maxNumBatchedTokens: 512
+    maxNumSeqs: 4
+    parallelism: { tensor: 1, data: 2 }
+    kvCache:
+      prefixCaching: true
+      subBlockSize: 256
+      offload: { tier: rds, rdsMaxChunks: 2000, rdsBufferSizeMb: 4096 }
+  compileCache: { size: 100Gi }

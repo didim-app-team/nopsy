@@ -1,0 +1,315 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: rds-model
+  name: rds-model-npu
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: rds-model
+    uid: uid-rds-model
+spec:
+  spec:
+    devices:
+      constraints:
+      - matchAttribute: resource.kubernetes.io/pcieRoot
+        requests:
+        - npu
+      requests:
+      - exactly:
+          allocationMode: ExactCount
+          count: 2
+          deviceClassName: npu.rebellions.ai
+          selectors:
+          - cel:
+              expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CR13"
+        name: npu
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: rds-model
+  name: rds-model-compile-cache
+  namespace: nopsy-serving
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 100Gi
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: rds-model
+    nopsy.ai/role: warmup
+    nopsy.ai/spec-hash: a80fae2635adafa1
+  name: rds-model-warmup-a80fae26
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: rds-model
+    uid: uid-rds-model
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: rds-model
+        app.kubernetes.io/managed-by: nopsy-operator
+        nopsy.ai/role: warmup
+    spec:
+      containers:
+      - args:
+        - serve
+        - org/rds-model
+        - --served-model-name
+        - rds-model
+        - --model-impl
+        - vllm
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8000'
+        - --max-model-len
+        - '8192'
+        - --block-size
+        - '1024'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '4'
+        - --rbln-num-devices-per-local-rank
+        - '1'
+        - --data-parallel-size
+        - '2'
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '256'
+        - --gpu-memory-utilization
+        - '0.85'
+        - --kv-transfer-config
+        - '{"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}'
+        command:
+        - /bin/sh
+        - -c
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm-warmup
+        env:
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        - name: LMCACHE_LOCAL_CPU
+          value: 'false'
+        - name: LMCACHE_STORAGE_PLUGINS
+          value: RDSBackend
+        - name: LMCACHE_EXTRA_CONFIG
+          value: '{"rds_max_chunks":2000,"rds_buffer_size":4096}'
+        image: img:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8000
+          name: http
+        resources:
+          claims:
+          - name: npu
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - ls /dev/rblnfs* >/dev/null
+        image: img:0.12.1
+        name: check-rblnfs
+      nodeSelector:
+        rebellions.ai/rds.present: 'true'
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: rds-model-npu
+      restartPolicy: Never
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: rds-model-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/instance: rds-model
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: rds-model
+    nopsy.ai/role: agg
+  name: rds-model
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: rds-model
+    uid: uid-rds-model
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: rds-model
+      app.kubernetes.io/managed-by: nopsy-operator
+      nopsy.ai/model: rds-model
+      nopsy.ai/role: agg
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      annotations:
+        nopsy.ai/spec-hash: a80fae2635adafa13fded598fccc691b6dbf839f4a10bbfd24dde7d709602fe7
+      labels:
+        app.kubernetes.io/instance: rds-model
+        app.kubernetes.io/managed-by: nopsy-operator
+        nopsy.ai/model: rds-model
+        nopsy.ai/role: agg
+    spec:
+      containers:
+      - args:
+        - serve
+        - org/rds-model
+        - --served-model-name
+        - rds-model
+        - --model-impl
+        - vllm
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8000'
+        - --max-model-len
+        - '8192'
+        - --block-size
+        - '1024'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '4'
+        - --rbln-num-devices-per-local-rank
+        - '1'
+        - --data-parallel-size
+        - '2'
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '256'
+        - --gpu-memory-utilization
+        - '0.85'
+        - --kv-transfer-config
+        - '{"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}'
+        command:
+        - vllm
+        env:
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        - name: LMCACHE_LOCAL_CPU
+          value: 'false'
+        - name: LMCACHE_STORAGE_PLUGINS
+          value: RDSBackend
+        - name: LMCACHE_EXTRA_CONFIG
+          value: '{"rds_max_chunks":2000,"rds_buffer_size":4096}'
+        image: img:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8000
+          name: http
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        resources:
+          claims:
+          - name: npu
+        startupProbe:
+          failureThreshold: 360
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      initContainers:
+      - command:
+        - /bin/sh
+        - -c
+        - ls /dev/rblnfs* >/dev/null
+        image: img:0.12.1
+        name: check-rblnfs
+      nodeSelector:
+        rebellions.ai/rds.present: 'true'
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: rds-model-npu
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: rds-model-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: rds-model
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: rds-model
+    nopsy.ai/role: agg
+  name: rds-model
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: rds-model
+    uid: uid-rds-model
+spec:
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000
+  selector:
+    app.kubernetes.io/instance: rds-model
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: rds-model
+    nopsy.ai/role: agg
+---
+name: rds-model
+task: chat
+modalities:
+- text
+model_impl: vllm
+max_model_len: 8192
+sub_block_size: 256
+mm_limits: null

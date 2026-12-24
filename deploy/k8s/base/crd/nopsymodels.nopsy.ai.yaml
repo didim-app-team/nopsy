@@ -1,0 +1,301 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: nopsymodels.nopsy.ai
+spec:
+  group: nopsy.ai
+  names:
+    kind: NopsyModel
+    plural: nopsymodels
+    shortNames:
+    - nm
+    singular: nopsymodel
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.servedModelName
+      name: Model
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.readyReplicas
+      name: Ready
+      type: integer
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: Auto-generated derived type for NopsyModelSpec via `CustomResource`
+        properties:
+          spec:
+            properties:
+              compileCache:
+                properties:
+                  size:
+                    type: string
+                  storageClassName:
+                    nullable: true
+                    type: string
+                required:
+                - size
+                type: object
+              engine:
+                properties:
+                  blockSize:
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  extraArgs:
+                    items:
+                      type: string
+                    type: array
+                  kvCache:
+                    default:
+                      dtype: auto
+                      prefixCaching: false
+                    properties:
+                      dtype:
+                        default: auto
+                        enum:
+                        - auto
+                        - fp8
+                        type: string
+                      gpuMemoryUtilization:
+                        format: float
+                        nullable: true
+                        type: number
+                      offload:
+                        nullable: true
+                        properties:
+                          cpuMaxGb:
+                            format: uint32
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
+                          rdsBufferSizeMb:
+                            format: uint32
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
+                          rdsMaxChunks:
+                            format: uint32
+                            minimum: 0.0
+                            nullable: true
+                            type: integer
+                          tier:
+                            default: none
+                            enum:
+                            - none
+                            - cpu
+                            - rds
+                            type: string
+                        type: object
+                      prefixCaching:
+                        default: false
+                        type: boolean
+                      prefixMatchUnit:
+                        description: state-space 하이브리드 모델 전용(`subBlockSize`와 동시 지정 불가).
+                        format: uint32
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                      subBlockSize:
+                        format: uint32
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                    type: object
+                  maxModelLen:
+                    format: uint32
+                    minimum: 0.0
+                    type: integer
+                  maxNumBatchedTokens:
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  maxNumSeqs:
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  mmLimits:
+                    description: 카탈로그에 실릴 VLM 미디어 한도(이미지 모달리티 모델만).
+                    nullable: true
+                    properties:
+                      maxImageBytes:
+                        format: uint64
+                        minimum: 0.0
+                        type: integer
+                      maxImages:
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                      maxPixels:
+                        format: uint64
+                        minimum: 0.0
+                        type: integer
+                    required:
+                    - maxImageBytes
+                    - maxImages
+                    - maxPixels
+                    type: object
+                  modelImpl:
+                    description: 생략 시 ATOM은 `transformers`, `RBLN-CR13`은 거절(`auto` 금지).
+                    enum:
+                    - transformers
+                    - vllm
+                    - null
+                    nullable: true
+                    type: string
+                  parallelism:
+                    nullable: true
+                    properties:
+                      data:
+                        default: 1
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                      pipeline:
+                        default: 1
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                      tensor:
+                        default: 1
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                    type: object
+                required:
+                - maxModelLen
+                type: object
+              image:
+                type: string
+              modalities:
+                default:
+                - text
+                items:
+                  enum:
+                  - text
+                  - image
+                  - audio
+                  type: string
+                type: array
+              npu:
+                properties:
+                  devicesPerReplica:
+                    format: uint32
+                    minimum: 0.0
+                    type: integer
+                  product:
+                    enum:
+                    - RBLN-CA22
+                    - RBLN-CA25
+                    - RBLN-CR13
+                    type: string
+                  samePcieRoot:
+                    default: false
+                    type: boolean
+                required:
+                - devicesPerReplica
+                - product
+                type: object
+              replicas:
+                default: 1
+                format: int32
+                type: integer
+              resources:
+                default: {}
+                properties:
+                  cpu:
+                    nullable: true
+                    type: string
+                  memoryGb:
+                    description: 'Pod 메모리 `limits`(GiB). `offload.tier: cpu`이면 `cpuMaxGb`보다 커야 한다.'
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                type: object
+              servedModelName:
+                type: string
+              source:
+                properties:
+                  hfId:
+                    type: string
+                  revision:
+                    nullable: true
+                    type: string
+                required:
+                - hfId
+                type: object
+              task:
+                description: '`Task`는 `nopsy-common`의 `snake_case` 열거형을 그대로 쓰므로 스키마용 래퍼를 둔다.'
+                enum:
+                - chat
+                - embedding
+                - rerank
+                - audio_transcription
+                type: string
+            required:
+            - compileCache
+            - engine
+            - image
+            - npu
+            - servedModelName
+            - source
+            - task
+            type: object
+          status:
+            nullable: true
+            properties:
+              conditions:
+                default: []
+                items:
+                  properties:
+                    message:
+                      nullable: true
+                      type: string
+                    reason:
+                      nullable: true
+                      type: string
+                    status:
+                      type: string
+                    type:
+                      type: string
+                  required:
+                  - status
+                  - type
+                  type: object
+                type: array
+              message:
+                description: 사람이 읽는 사유(검증 오류·Warm-up 실패 등).
+                nullable: true
+                type: string
+              observedSpecHash:
+                nullable: true
+                type: string
+              phase:
+                default: Pending
+                enum:
+                - Pending
+                - Invalid
+                - WarmingUp
+                - Ready
+                - Degraded
+                type: string
+              readyReplicas:
+                default: 0
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        title: NopsyModel
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

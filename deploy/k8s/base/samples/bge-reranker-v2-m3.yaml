@@ -1,0 +1,18 @@
+# ATOM(RBLN-CA22) Pooling 리랭커.
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata:
+  name: bge-reranker-v2-m3
+  namespace: nopsy-serving
+spec:
+  servedModelName: bge-reranker-v2-m3
+  source: { hfId: BAAI/bge-reranker-v2-m3, revision: 0123456789abcdef0123456789abcdef01234567 }
+  task: rerank
+  image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+  npu: { product: RBLN-CA22, devicesPerReplica: 1 }
+  replicas: 1
+  engine:
+    modelImpl: transformers
+    maxModelLen: 8192
+    maxNumSeqs: 8
+  compileCache: { storageClassName: rwx, size: 50Gi }

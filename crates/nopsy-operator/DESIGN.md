@@ -1,0 +1,54 @@
+# nopsy-operator
+
+`NopsyModel` CR → 서빙 리소스 렌더링·조정. 계약은 [ARCHITECTURE.md](../../ARCHITECTURE.md) §1.10, §3.6, §3.10이며 여기서는 내부 구조만 기록한다.
+
+## 모듈
+
+| 모듈 | 책임 |
+|------|------|
+| `crd` | `NopsyModel`(`nopsy.ai/v1alpha1`, Namespaced) spec/status 타입(`kube::CustomResource` + `schemars`). `crdgen` 서브커맨드가 CRD YAML을 출력한다 |
+| `validate` | 순수 함수 검증(제품×`modelImpl`×태스크×KV 규칙). 위반 사유 목록을 모두 반환한다(`phase: Invalid`의 `message`) |
+| `args` | 검증된 spec → `vllm serve` 인자·환경변수. **Warm-up `Job`과 `Deployment`가 같은 결과를 쓴다**(인자 동일성) |
+| `render` | 순수 함수 렌더러: `ResourceClaimTemplate`·PVC·Warm-up `Job`·`Deployment`·`Service`·카탈로그 항목. K8s 호출 없음 |
+| `hash` | `observedSpecHash = SHA256(image ‖ source ‖ npu ‖ engine ‖ task)` |
+| `controller` (M5.2) | 조정 루프: PVC → Warm-up → Deployment → 카탈로그 `ConfigMap` → status |
+
+## 서빙 인자 매핑 (`vllm-rbln 0.12.1` 문서 기준)
+
+| spec | 인자 |
+|------|------|
+| `source.hfId` | `vllm serve <hfId>` (+ `--revision <revision>`) |
+| `servedModelName` | `--served-model-name` |
+| `engine.modelImpl` | `--model-impl transformers\|vllm` (`auto` 금지) |
+| `maxModelLen`·`blockSize`·`maxNumBatchedTokens`·`maxNumSeqs` | `--max-model-len`·`--block-size`·`--max-num-batched-tokens`·`--max-num-seqs` |
+| ATOM·CR13(transformers) 장치 수 | `--rbln-num-devices-per-local-rank` = `devicesPerReplica`(ATOM) / `1`(CR13) |
+| `parallelism` (CR13+vllm) | `--tensor-parallel-size`·`--pipeline-parallel-size`·`--data-parallel-size` (1 초과일 때만) |
+| `task: embedding\|rerank` | `--runner pooling` |
+| `kvCache.prefixCaching` | `--enable-prefix-caching` + (`subBlockSize` → `--rbln-sub-block-size`, `prefixMatchUnit` → `--prefix-match-unit`) |
+| `kvCache.dtype: fp8` | `--kv-cache-dtype fp8` |
+| `kvCache.gpuMemoryUtilization` | `--gpu-memory-utilization` |
+| `offload.tier: cpu\|rds` | `--kv-transfer-config {"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}` + 환경변수(`LMCACHE_*`) |
+| `extraArgs` | 그대로 뒤에 덧붙임 |
+
+환경변수: `VLLM_CACHE_ROOT=/cache/vllm`, `HF_HOME=/cache/hf`(둘 다 RWX 컴파일 캐시 PVC `/cache`). LMCache는 `cpu`: `LMCACHE_LOCAL_CPU=true`·`LMCACHE_MAX_LOCAL_CPU_SIZE=<cpuMaxGb>`, `rds`: `LMCACHE_LOCAL_CPU=false`·`LMCACHE_STORAGE_PLUGINS=RDSBackend`·`LMCACHE_EXTRA_CONFIG={"rds_max_chunks":..,"rds_buffer_size":..}`.
+
+## 리소스 이름·라벨
+
+`<cr>` = CR 이름. `ResourceClaimTemplate` `<cr>-npu`, PVC `<cr>-compile-cache`, `Deployment`·`Service` `<cr>`, Warm-up `Job` `<cr>-warmup-<hash8>`(spec가 바뀌면 새 `Job`). 모든 리소스에 `app.kubernetes.io/managed-by=nopsy-operator`, `nopsy.ai/model=<servedModelName>`, Pod에는 `nopsy.ai/role=agg`. Warm-up `Job` Pod에는 `nopsy.ai/model`을 붙이지 않는다(telemetry·`Service`가 워밍업 Pod를 서빙 엔드포인트로 오인하지 않도록 `nopsy.ai/role=warmup`).
+
+## 가정·한계
+
+- Warm-up `Job`은 서빙과 같은 이미지·인자로 서버를 띄워 `/health`가 응답하면(= 컴파일·warm-up 완료) 서버를 종료하고 성공 종료한다.
+- `audio_transcription`은 `vllm-rbln[audio]` 이미지를 요구하지만 operator는 이미지 내용을 검사하지 않는다(샘플은 `audio` 태그 이미지를 사용).
+- `rds` 티어의 `/dev/rblnfs*`는 RCNS가 Pod에 제공한다고 가정하고 `initContainer`는 존재만 확인한다.
+
+## Commands
+
+```bash
+cargo test -p nopsy-operator                      # 검증 테이블·렌더러 골든·CRD 일치 (외부 의존 없음)
+UPDATE_GOLDEN=1 cargo test -p nopsy-operator --test render golden   # 골든 갱신 후 git diff 검토
+UPDATE_CRD=1 cargo test -p nopsy-operator --test crd                # CRD 매니페스트 갱신
+cargo run -p nopsy-operator -- crdgen             # CRD YAML 출력
+```
+
+골든 입력은 `deploy/k8s/base/samples/*.yaml`(태스크별 샘플 6종)과 `tests/fixtures/*.yaml`(RDS 등 테스트 전용)이다.

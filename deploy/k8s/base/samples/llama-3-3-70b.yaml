@@ -1,0 +1,27 @@
+# Rebel100(RBLN-CR13) `vllm` LLM: 카드 4장 텐서 병렬, FP8 KV, LMCache CPU 오프로딩.
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata:
+  name: llama-3-3-70b
+  namespace: nopsy-serving
+spec:
+  servedModelName: llama-3.3-70b
+  source: { hfId: meta-llama/Llama-3.3-70B-Instruct, revision: 0123456789abcdef0123456789abcdef01234567 }
+  task: chat
+  image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+  npu: { product: RBLN-CR13, devicesPerReplica: 4, samePcieRoot: true }
+  replicas: 1
+  resources: { memoryGb: 128 }
+  engine:
+    modelImpl: vllm
+    maxModelLen: 16384
+    blockSize: 1024
+    maxNumBatchedTokens: 512
+    maxNumSeqs: 8
+    parallelism: { tensor: 4 }
+    kvCache:
+      dtype: fp8
+      prefixCaching: true
+      subBlockSize: 256
+      offload: { tier: cpu, cpuMaxGb: 32 }
+  compileCache: { storageClassName: rwx, size: 300Gi }

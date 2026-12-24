@@ -1,0 +1,302 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: llama-3.3-70b
+  name: llama-3-3-70b-npu
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: llama-3-3-70b
+    uid: uid-llama-3-3-70b
+spec:
+  spec:
+    devices:
+      constraints:
+      - matchAttribute: resource.kubernetes.io/pcieRoot
+        requests:
+        - npu
+      requests:
+      - exactly:
+          allocationMode: ExactCount
+          count: 4
+          deviceClassName: npu.rebellions.ai
+          selectors:
+          - cel:
+              expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CR13"
+        name: npu
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: llama-3.3-70b
+  name: llama-3-3-70b-compile-cache
+  namespace: nopsy-serving
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 300Gi
+  storageClassName: rwx
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: llama-3.3-70b
+    nopsy.ai/role: warmup
+    nopsy.ai/spec-hash: 67346eea25b371c0
+  name: llama-3-3-70b-warmup-67346eea
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: llama-3-3-70b
+    uid: uid-llama-3-3-70b
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: llama-3-3-70b
+        app.kubernetes.io/managed-by: nopsy-operator
+        nopsy.ai/role: warmup
+    spec:
+      containers:
+      - args:
+        - serve
+        - meta-llama/Llama-3.3-70B-Instruct
+        - --served-model-name
+        - llama-3.3-70b
+        - --revision
+        - 0123456789abcdef0123456789abcdef01234567
+        - --model-impl
+        - vllm
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8000'
+        - --max-model-len
+        - '16384'
+        - --block-size
+        - '1024'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '8'
+        - --rbln-num-devices-per-local-rank
+        - '1'
+        - --tensor-parallel-size
+        - '4'
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '256'
+        - --kv-cache-dtype
+        - fp8
+        - --kv-transfer-config
+        - '{"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}'
+        command:
+        - /bin/sh
+        - -c
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm-warmup
+        env:
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        - name: LMCACHE_LOCAL_CPU
+          value: 'true'
+        - name: LMCACHE_MAX_LOCAL_CPU_SIZE
+          value: '32'
+        image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8000
+          name: http
+        resources:
+          claims:
+          - name: npu
+          limits:
+            memory: 128Gi
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: llama-3-3-70b-npu
+      restartPolicy: Never
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: llama-3-3-70b-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/instance: llama-3-3-70b
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: llama-3.3-70b
+    nopsy.ai/role: agg
+  name: llama-3-3-70b
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: llama-3-3-70b
+    uid: uid-llama-3-3-70b
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: llama-3-3-70b
+      app.kubernetes.io/managed-by: nopsy-operator
+      nopsy.ai/model: llama-3.3-70b
+      nopsy.ai/role: agg
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      annotations:
+        nopsy.ai/spec-hash: 67346eea25b371c09201facc6a425a75eb53910e29723494fec9f3396860bc37
+      labels:
+        app.kubernetes.io/instance: llama-3-3-70b
+        app.kubernetes.io/managed-by: nopsy-operator
+        nopsy.ai/model: llama-3.3-70b
+        nopsy.ai/role: agg
+    spec:
+      containers:
+      - args:
+        - serve
+        - meta-llama/Llama-3.3-70B-Instruct
+        - --served-model-name
+        - llama-3.3-70b
+        - --revision
+        - 0123456789abcdef0123456789abcdef01234567
+        - --model-impl
+        - vllm
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8000'
+        - --max-model-len
+        - '16384'
+        - --block-size
+        - '1024'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '8'
+        - --rbln-num-devices-per-local-rank
+        - '1'
+        - --tensor-parallel-size
+        - '4'
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '256'
+        - --kv-cache-dtype
+        - fp8
+        - --kv-transfer-config
+        - '{"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}'
+        command:
+        - vllm
+        env:
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        - name: LMCACHE_LOCAL_CPU
+          value: 'true'
+        - name: LMCACHE_MAX_LOCAL_CPU_SIZE
+          value: '32'
+        image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8000
+          name: http
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        resources:
+          claims:
+          - name: npu
+          limits:
+            memory: 128Gi
+        startupProbe:
+          failureThreshold: 360
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: llama-3-3-70b-npu
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: llama-3-3-70b-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: llama-3-3-70b
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: llama-3.3-70b
+    nopsy.ai/role: agg
+  name: llama-3-3-70b
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: llama-3-3-70b
+    uid: uid-llama-3-3-70b
+spec:
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000
+  selector:
+    app.kubernetes.io/instance: llama-3-3-70b
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: llama-3.3-70b
+    nopsy.ai/role: agg
+---
+name: llama-3.3-70b
+task: chat
+modalities:
+- text
+model_impl: vllm
+max_model_len: 16384
+sub_block_size: 256
+mm_limits: null

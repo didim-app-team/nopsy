@@ -1,0 +1,278 @@
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: exaone-3.5-32b
+  name: exaone-3-5-32b-npu
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: exaone-3-5-32b
+    uid: uid-exaone-3-5-32b
+spec:
+  spec:
+    devices:
+      constraints:
+      - matchAttribute: resource.kubernetes.io/pcieRoot
+        requests:
+        - npu
+      requests:
+      - exactly:
+          allocationMode: ExactCount
+          count: 8
+          deviceClassName: npu.rebellions.ai
+          selectors:
+          - cel:
+              expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CA25"
+        name: npu
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: exaone-3.5-32b
+  name: exaone-3-5-32b-compile-cache
+  namespace: nopsy-serving
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 200Gi
+  storageClassName: rwx
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: exaone-3.5-32b
+    nopsy.ai/role: warmup
+    nopsy.ai/spec-hash: 63877eea16f927b1
+  name: exaone-3-5-32b-warmup-63877eea
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: exaone-3-5-32b
+    uid: uid-exaone-3-5-32b
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: exaone-3-5-32b
+        app.kubernetes.io/managed-by: nopsy-operator
+        nopsy.ai/role: warmup
+    spec:
+      containers:
+      - args:
+        - serve
+        - LGAI-EXAONE/EXAONE-3.5-32B-Instruct
+        - --served-model-name
+        - exaone-3.5-32b
+        - --revision
+        - 0123456789abcdef0123456789abcdef01234567
+        - --model-impl
+        - transformers
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8000'
+        - --max-model-len
+        - '32768'
+        - --block-size
+        - '16384'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '4'
+        - --rbln-num-devices-per-local-rank
+        - '8'
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '512'
+        command:
+        - /bin/sh
+        - -c
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm-warmup
+        env:
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8000
+          name: http
+        resources:
+          claims:
+          - name: npu
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: exaone-3-5-32b-npu
+      restartPolicy: Never
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: exaone-3-5-32b-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/instance: exaone-3-5-32b
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: exaone-3.5-32b
+    nopsy.ai/role: agg
+  name: exaone-3-5-32b
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: exaone-3-5-32b
+    uid: uid-exaone-3-5-32b
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: exaone-3-5-32b
+      app.kubernetes.io/managed-by: nopsy-operator
+      nopsy.ai/model: exaone-3.5-32b
+      nopsy.ai/role: agg
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      annotations:
+        nopsy.ai/spec-hash: 63877eea16f927b1bde0d5f030b418bc95139d66fd01eaea04ece623f2558969
+      labels:
+        app.kubernetes.io/instance: exaone-3-5-32b
+        app.kubernetes.io/managed-by: nopsy-operator
+        nopsy.ai/model: exaone-3.5-32b
+        nopsy.ai/role: agg
+    spec:
+      containers:
+      - args:
+        - serve
+        - LGAI-EXAONE/EXAONE-3.5-32B-Instruct
+        - --served-model-name
+        - exaone-3.5-32b
+        - --revision
+        - 0123456789abcdef0123456789abcdef01234567
+        - --model-impl
+        - transformers
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8000'
+        - --max-model-len
+        - '32768'
+        - --block-size
+        - '16384'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '4'
+        - --rbln-num-devices-per-local-rank
+        - '8'
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '512'
+        command:
+        - vllm
+        env:
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8000
+          name: http
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        resources:
+          claims:
+          - name: npu
+        startupProbe:
+          failureThreshold: 360
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: exaone-3-5-32b-npu
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: exaone-3-5-32b-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/instance: exaone-3-5-32b
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: exaone-3.5-32b
+    nopsy.ai/role: agg
+  name: exaone-3-5-32b
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: exaone-3-5-32b
+    uid: uid-exaone-3-5-32b
+spec:
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000
+  selector:
+    app.kubernetes.io/instance: exaone-3-5-32b
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: exaone-3.5-32b
+    nopsy.ai/role: agg
+---
+name: exaone-3.5-32b
+task: chat
+modalities:
+- text
+model_impl: transformers
+max_model_len: 32768
+sub_block_size: 512
+mm_limits: null

@@ -1,0 +1,23 @@
+# ATOM(RBLN-CA25) `transformers` VLM: 이미지 입력과 미디어 한도(카탈로그 `mm_limits`)를 선언한다.
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata:
+  name: qwen3-vl-8b
+  namespace: nopsy-serving
+spec:
+  servedModelName: qwen3-vl-8b
+  source: { hfId: Qwen/Qwen3-VL-8B-Instruct, revision: 0123456789abcdef0123456789abcdef01234567 }
+  task: chat
+  modalities: [text, image]
+  image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+  npu: { product: RBLN-CA25, devicesPerReplica: 4, samePcieRoot: true }
+  replicas: 1
+  engine:
+    modelImpl: transformers
+    maxModelLen: 32768
+    blockSize: 8192
+    maxNumBatchedTokens: 512
+    maxNumSeqs: 2
+    kvCache: { prefixCaching: true, subBlockSize: 512 }
+    mmLimits: { maxImages: 4, maxImageBytes: 10485760, maxPixels: 4194304 }
+  compileCache: { storageClassName: rwx, size: 200Gi }
