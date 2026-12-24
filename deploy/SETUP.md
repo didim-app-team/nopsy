@@ -65,6 +65,10 @@ kubectl -n nopsy-serving get nopsymodels          # PHASE: WarmingUp → Ready
 - 게이트드 모델 등 Hugging Face 인증이 필요한 가중치는 현재 CR로 토큰을 주입할 수 없다: 캐시 PVC의 `/cache/hf`에 미리 받아 두거나 접근 가능한 미러를 쓴다.
 - CR을 지워도 컴파일 캐시 PVC(`<cr>-compile-cache`)는 남는다. 재배포 시 재사용되며, 불필요하면 `kubectl delete pvc`로 직접 지운다.
 
+### P/D 분리 서빙(Rebel100, `samples/minimax-m2-7-pd.yaml`)
+
+`spec.disaggregation`을 쓰는 CR은 prefill·decode 두 Deployment와 llm-d EPP·`InferencePool`·Gateway를 만든다. 추가 요건: Gateway API + Inference Extension CRD(`InferencePool` `inference.networking.k8s.io/v1`), Gateway 구현체(기본 `istio`; 다른 구현체는 `router.gatewayClassName`·`router.endpointUrl` 지정), dranet(RoCE NIC DRA 드라이버), `router.eppImage`·`routingSidecarImage`를 실제 이미지로 교체. 게이트웨이는 카탈로그의 `pool_endpoint`(기본 `http://<cr>-gateway-istio.nopsy-serving.svc.cluster.local:80`)를 단일 엔드포인트로 호출한다.
+
 ## 5. 가상 키 발급
 
 gateway는 `nopsy-gateway-keys` Secret의 `keys.yaml`(빈 목록 `[]`이 기본)을 파일 변경 시 핫 리로드한다.
@@ -119,5 +123,6 @@ kubectl kustomize deploy/k8s/base | kubeconform -strict -ignore-missing-schemas 
 
 - DRA 모드 NPU Operator 하에서 `ResourceClaimTemplate`(CEL `productName`·`pcieRoot` 제약) 스케줄링, RSMD·Kubelet PodResources(DRA `cdi_devices`) 해석.
 - `vllm-rbln` 서빙 인자·`lmcache-rbln` 환경변수(CPU/RDS)의 실제 동작, `--kv-transfer-config` 형식.
+- P/D 분리: EPP·routing sidecar 플래그·이미지, NIXL RoCE KV 전송, `InferencePool` 라우팅(1P1D 수동 스모크).
 - Rebel100(CR13) RoCE/RDS 경로, 실제 Cold Compile 시간과 PVC 용량 산정.
 - `ml-onnx` 가드레일·L3 시맨틱 캐시의 실모델 벤치마크.

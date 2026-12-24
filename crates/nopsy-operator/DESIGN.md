@@ -50,6 +50,18 @@
 - Job 상태: `status.succeeded>0` → 성공, `Failed=True` 조건 → 실패, 그 외 진행 중. Deployment Ready는 `min(readyReplicas, updatedReplicas)`.
 - rustls: `kube`의 `ring` feature로 암호 제공자를 고정한다(미지정 시 런타임 패닉).
 
+## P/D 분리 (M6.1)
+
+`spec.disaggregation`이 있으면 `render`는 역할별 **유닛**(`Unit`: ResourceClaimTemplate·Warm-up Job·Deployment)을 `prefill`·`decode` 두 개 만들고, 공통으로 PVC(컴파일 캐시 공유)와 라우터 리소스(`router` 모듈: EPP ServiceAccount·Role·RoleBinding·ConfigMap·Deployment·Service, `InferencePool`, Gateway, HTTPRoute, `istio` 클래스면 EPP `DestinationRule`)를 만든다. 서빙 `Service`는 만들지 않는다(진입점은 Gateway → `InferencePool`).
+
+- 이름: `<cr>-prefill`·`<cr>-decode`(Deployment), `<cr>-<role>-npu`(claim), `<cr>-<role>-warmup-<h8>`. Pod에 `nopsy.ai/role`·`llm-d.ai/role`=`prefill|decode`(telemetry `serving_role`·EPP 필터 입력).
+- 인자(`args::serve_role`): 두 역할이 모델·`block-size`·dtype·`--speculative-config`·`--served-model-name` 등 공통 플래그를 동일하게 갖고(extraArgs로 덮어쓰기 거절), 역할별로 병렬화(prefill PP / decode DP+`--enable-expert-parallel`)·`maxNumSeqs`·포트(prefill 8000, decode vLLM 8200 + 8000은 routing sidecar)·`kv-transfer-config`(`RblnNixlConnector`, `kv_buffer_device: rbln`)가 갈린다. LMCache(`offload.tier != none`)는 prefill에만 `MultiConnector`로 결합하고 decode에는 LMCache 환경·`gpu-memory-utilization` 기본값을 주지 않는다.
+- DRA: 역할 claim에 NPU와 dranet RoCE NIC(`deviceClassName dranet`, `dra.net/rdma == true`) 요청 + NUMA `matchAttribute`.
+- 검증(`validate_disaggregation`): CR13+vllm+task chat만, 최상위 병렬화·`maxNumSeqs`·`replicas`는 비움(역할별로 지정), `blockSize` 필수, prefill `maxNumSeqs >= pipeline`, PP·DP 배타, decode DP는 `maxNumBatchedTokens % maxNumSeqs == 0`, `expertParallel`은 decode에서 `data > 1`일 때만, 라우터 이미지 필수.
+- 해시: `replicas`는 제외하고 `disaggregation` 전체를 포함 → 레플리카 변경은 Warm-up 없이 반영.
+- 조정: 역할마다 `plan`을 따로 돌려 Warm-up→롤아웃을 독립 진행하고 `plan::merge`로 status를 합친다(최악 단계 대표, `readyReplicas`는 역할 최소값). 라우터 리소스는 `DynamicObject` SSA로 적용한다. 카탈로그 항목에는 `pool_endpoint`(기본 `http://<cr>-gateway-istio.<ns>.svc.cluster.local:80`, `router.endpointUrl`로 재정의)가 들어가 게이트웨이가 풀을 논리 엔드포인트로 쓴다.
+- 이미지 태그·EPP 플래그·플러그인 구성은 Rebellions `coding-assistant-stack` 기준 설계에서 가져온 **가정**이며 실제 클러스터에서 검증되지 않았다.
+
 ## 가정·한계
 
 - Warm-up `Job`은 서빙과 같은 이미지·인자로 서버를 띄워 `/health`가 응답하면(= 컴파일·warm-up 완료) 서버를 종료하고 성공 종료한다.

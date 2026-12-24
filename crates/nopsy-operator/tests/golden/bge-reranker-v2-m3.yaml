@@ -1,3 +1,19 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: bge-reranker-v2-m3
+  name: bge-reranker-v2-m3-compile-cache
+  namespace: nopsy-serving
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 50Gi
+  storageClassName: rwx
+---
 apiVersion: resource.k8s.io/v1
 kind: ResourceClaimTemplate
 metadata:
@@ -24,22 +40,6 @@ spec:
           - cel:
               expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CA22"
         name: npu
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: nopsy-operator
-    nopsy.ai/model: bge-reranker-v2-m3
-  name: bge-reranker-v2-m3-compile-cache
-  namespace: nopsy-serving
-spec:
-  accessModes:
-  - ReadWriteMany
-  resources:
-    requests:
-      storage: 50Gi
-  storageClassName: rwx
 ---
 apiVersion: batch/v1
 kind: Job

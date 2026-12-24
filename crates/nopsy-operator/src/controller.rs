@@ -20,8 +20,8 @@ use serde::de::DeserializeOwned;
 
 use crate::catalog;
 use crate::crd::{NopsyModel, NopsyModelStatus, Phase};
-use crate::plan::{DeployObs, JobState, Observed, Step, plan};
-use crate::render::{CATALOG_CONFIGMAP, HASH_KEY, Rendered, render};
+use crate::plan::{DeployObs, JobState, Observed, Plan, Step, merge, plan};
+use crate::render::{CATALOG_CONFIGMAP, HASH_KEY, Unit, render};
 
 const MANAGER: &str = "nopsy-operator";
 const FINALIZER: &str = "nopsy.ai/finalizer";
@@ -79,15 +79,42 @@ fn deploy_obs(d: &Deployment) -> DeployObs {
     }
 }
 
-async fn observe(client: &Client, ns: &str, r: &Rendered) -> Result<Observed, Error> {
+async fn observe(client: &Client, ns: &str, u: &Unit) -> Result<Observed, Error> {
     let jobs: Api<Job> = Api::namespaced(client.clone(), ns);
     let deps: Api<Deployment> = Api::namespaced(client.clone(), ns);
-    let job = jobs.get_opt(&r.warmup.name_any()).await?;
-    let dep = deps.get_opt(&r.deployment.name_any()).await?;
+    let job = jobs.get_opt(&u.warmup.name_any()).await?;
+    let dep = deps.get_opt(&u.deployment.name_any()).await?;
     Ok(Observed {
         warmup: job.as_ref().map(job_state),
         deployment: dep.as_ref().map(deploy_obs),
     })
+}
+
+/// 렌더러가 만든 JSON 오브젝트(Gateway API·InferencePool 등 `k8s-openapi`에 없는 종류 포함)를 적용한다.
+async fn apply_value(client: &Client, ns: &str, v: &serde_json::Value) -> Result<(), Error> {
+    let api_version = v["apiVersion"].as_str().unwrap_or_default();
+    let kind = v["kind"].as_str().unwrap_or_default();
+    let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
+    let plural = match kind {
+        "ServiceAccount" => "serviceaccounts".to_string(),
+        "Role" => "roles".into(),
+        "RoleBinding" => "rolebindings".into(),
+        "ConfigMap" => "configmaps".into(),
+        "Deployment" => "deployments".into(),
+        "Service" => "services".into(),
+        "InferencePool" => "inferencepools".into(),
+        "Gateway" => "gateways".into(),
+        "HTTPRoute" => "httproutes".into(),
+        "DestinationRule" => "destinationrules".into(),
+        other => format!("{}s", other.to_lowercase()),
+    };
+    let gvk = kube::api::GroupVersionKind::gvk(group, version, kind);
+    let ar = kube::api::ApiResource::from_gvk_with_plural(&gvk, &plural);
+    let api: Api<kube::api::DynamicObject> = Api::namespaced_with(client.clone(), ns, &ar);
+    let name = v["metadata"]["name"].as_str().unwrap_or_default();
+    api.patch(name, &PatchParams::apply(MANAGER).force(), &Patch::Apply(v))
+        .await?;
+    Ok(())
 }
 
 async fn patch_status(client: &Client, ns: &str, name: &str, status: &NopsyModelStatus) -> Result<(), Error> {
@@ -166,20 +193,33 @@ pub async fn reconcile_once(nm: &NopsyModel, client: &Client) -> Result<Duration
             return Ok(Duration::from_secs(300));
         }
     };
-    let obs = observe(client, &ns, &rendered).await?;
-    let p = plan(&rendered.spec_hash, nm.spec.replicas, &obs);
-    for step in &p.steps {
-        match step {
-            Step::Claim => drop(apply(client, &ns, &rendered.claim).await?),
-            Step::Pvc => drop(apply(client, &ns, &rendered.pvc).await?),
-            Step::Service => drop(apply(client, &ns, &rendered.service).await?),
-            Step::Warmup => drop(apply(client, &ns, &rendered.warmup).await?),
-            Step::Deployment => drop(apply(client, &ns, &rendered.deployment).await?),
+    let mut plans: Vec<Plan> = Vec::new();
+    for u in &rendered.units {
+        let obs = observe(client, &ns, u).await?;
+        plans.push(plan(&rendered.spec_hash, u.replicas, &obs));
+    }
+    // 공통 리소스: PVC → Service → P/D 라우터. 그다음 역할별로 claim → Warm-up → 롤아웃.
+    drop(apply(client, &ns, &rendered.pvc).await?);
+    for svc in &rendered.services {
+        drop(apply(client, &ns, svc).await?);
+    }
+    for x in &rendered.extras {
+        apply_value(client, &ns, x).await?;
+    }
+    for (u, p) in rendered.units.iter().zip(&plans) {
+        for step in &p.steps {
+            match step {
+                Step::Claim => drop(apply(client, &ns, &u.claim).await?),
+                Step::Warmup => drop(apply(client, &ns, &u.warmup).await?),
+                Step::Deployment => drop(apply(client, &ns, &u.deployment).await?),
+                Step::Pvc | Step::Service => {}
+            }
         }
     }
-    patch_status(client, &ns, &name, &p.status).await?;
+    let status = merge(&plans);
+    patch_status(client, &ns, &name, &status).await?;
     sync_catalog(client, &ns, None).await?;
-    if p.status.phase == Phase::Ready {
+    if status.phase == Phase::Ready {
         delete_stale_warmups(client, &ns, &nm.spec.served_model_name, &rendered.spec_hash).await?;
         Ok(Duration::from_secs(300))
     } else {

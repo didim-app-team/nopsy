@@ -56,6 +56,10 @@ pub struct ModelSpec {
     pub sub_block_size: Option<u32>,
     #[serde(default)]
     pub mm_limits: Option<MmLimits>,
+    /// P/D 분리 모델의 `InferencePool` 진입점(Gateway) URL. 있으면 gateway는 Pod를 직접 고르지 않고
+    /// 이 URL을 논리 엔드포인트 하나로 취급한다(ARCHITECTURE §3.10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_endpoint: Option<String>,
 }
 
 impl ModelSpec {

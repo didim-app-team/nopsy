@@ -7,4 +7,5 @@ pub mod crd;
 pub mod hash;
 pub mod plan;
 pub mod render;
+pub mod router;
 pub mod validate;

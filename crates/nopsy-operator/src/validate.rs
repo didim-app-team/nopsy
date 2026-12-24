@@ -1,6 +1,9 @@
 //! `NopsyModel` 검증(ARCHITECTURE.md §3.10): 위반 사유를 모두 모아 반환한다.
 
-use crate::crd::{KvDtype, ModalityKind, ModelImpl, NopsyModelSpec, OffloadTier, Parallelism, Product, TaskKind};
+use crate::crd::{
+    Disaggregation, KvDtype, ModalityKind, ModelImpl, NopsyModelSpec, OffloadTier, Parallelism, Product, RoleSpec,
+    TaskKind,
+};
 
 pub fn validate(spec: &NopsyModelSpec) -> Result<(), Vec<String>> {
     let mut e: Vec<String> = Vec::new();
@@ -82,7 +85,7 @@ pub fn validate(spec: &NopsyModelSpec) -> Result<(), Vec<String>> {
         if par.is_some() {
             e.push("engine.parallelism requires RBLN-CR13 with modelImpl vllm".into());
         }
-    } else {
+    } else if spec.disaggregation.is_none() {
         let p = par.unwrap_or(Parallelism {
             tensor: 1,
             pipeline: 1,
@@ -215,7 +218,134 @@ pub fn validate(spec: &NopsyModelSpec) -> Result<(), Vec<String>> {
         }
     }
 
+    if let Some(d) = &spec.disaggregation {
+        validate_disaggregation(spec, d, &mut e);
+    }
+
     if e.is_empty() { Ok(()) } else { Err(e) }
+}
+
+/// 두 역할이 반드시 같아야 하는 값이라 역할별 `extraArgs`로 바꿀 수 없는 플래그.
+const SHARED_FLAGS: &[&str] = &[
+    "--model",
+    "--served-model-name",
+    "--revision",
+    "--model-impl",
+    "--dtype",
+    "--kv-cache-dtype",
+    "--block-size",
+    "--speculative-config",
+    "--kv-transfer-config",
+    "--kv-events-config",
+];
+
+fn validate_disaggregation(spec: &NopsyModelSpec, d: &Disaggregation, e: &mut Vec<String>) {
+    let eng = &spec.engine;
+    if !(spec.npu.product == Product::Cr13 && effective_impl(spec) == ModelImpl::Vllm) {
+        e.push("disaggregation requires RBLN-CR13 + modelImpl vllm (ATOM and transformers cannot do P/D)".into());
+    }
+    if spec.task != TaskKind::Chat {
+        e.push("disaggregation supports only task chat".into());
+    }
+    if eng.parallelism.is_some() || eng.max_num_seqs.is_some() {
+        e.push("engine.parallelism/maxNumSeqs must be unset with disaggregation (set them per role)".into());
+    }
+    if spec.replicas != 1 {
+        e.push("replicas must be left at 1 with disaggregation (use prefill/decode.replicas)".into());
+    }
+    if eng.block_size.is_none() {
+        e.push("engine.blockSize is required with disaggregation (both roles must share it)".into());
+    }
+    for (name, r) in [("prefill", &d.prefill), ("decode", &d.decode)] {
+        validate_role(spec, name, r, e);
+    }
+    if d.prefill.expert_parallel {
+        e.push("disaggregation.prefill.expertParallel is not supported (decode only)".into());
+    }
+    if d.rdma.nics_per_pod == 0 {
+        e.push("disaggregation.rdma.nicsPerPod must be >= 1".into());
+    }
+    if let Some(c) = &d.speculative_config
+        && !serde_json::from_str::<serde_json::Value>(c).is_ok_and(|v| v.is_object())
+    {
+        e.push("disaggregation.speculativeConfig must be a JSON object".into());
+    }
+    let r = &d.router;
+    if r.epp_image.is_empty() || r.routing_sidecar_image.is_empty() {
+        e.push("disaggregation.router.eppImage and routingSidecarImage are required".into());
+    }
+    if r.gateway_class_name.is_empty() {
+        e.push("disaggregation.router.gatewayClassName must not be empty".into());
+    } else if r.gateway_class_name != "istio" && r.endpoint_url.is_none() {
+        e.push("disaggregation.router.endpointUrl is required unless gatewayClassName is istio".into());
+    }
+}
+
+fn validate_role(spec: &NopsyModelSpec, name: &str, r: &RoleSpec, e: &mut Vec<String>) {
+    let p = r.parallelism;
+    let at = |m: &str| format!("disaggregation.{name}: {m}");
+    if r.replicas < 0 {
+        e.push(at("replicas must be >= 0"));
+    }
+    if p.tensor == 0 || p.pipeline == 0 || p.data == 0 {
+        e.push(at("parallelism values must be >= 1"));
+        return;
+    }
+    let devices = spec.npu.devices_per_replica;
+    if p.tensor * p.pipeline * p.data != devices {
+        e.push(at(&format!(
+            "tensor x pipeline x data ({}) must equal npu.devicesPerReplica ({devices}) — both roles share one claim size",
+            p.tensor * p.pipeline * p.data
+        )));
+    }
+    if p.pipeline > 1 && p.data > 1 {
+        e.push(at("pipeline > 1 and data > 1 cannot be combined"));
+    }
+    if r.max_num_seqs == 0 {
+        e.push(at("maxNumSeqs must be >= 1"));
+    } else if r.max_num_seqs < p.pipeline {
+        e.push(at(&format!(
+            "maxNumSeqs ({}) must be >= pipeline ({})",
+            r.max_num_seqs, p.pipeline
+        )));
+    }
+    if p.data > 1
+        && r.max_num_seqs > 0
+        && spec
+            .engine
+            .max_num_batched_tokens
+            .is_none_or(|m| !m.is_multiple_of(r.max_num_seqs))
+    {
+        e.push(at(
+            "maxNumBatchedTokens must be set and divisible by maxNumSeqs when data > 1",
+        ));
+    }
+    if r.expert_parallel && p.data <= 1 {
+        e.push(at("expertParallel requires parallelism.data > 1"));
+    }
+    if let Some(g) = r.gpu_memory_utilization {
+        if !(g > 0.0 && g <= 1.0) {
+            e.push(at("gpuMemoryUtilization must be in (0, 1]"));
+        } else if name == "prefill"
+            && g > 0.85
+            && spec
+                .engine
+                .kv_cache
+                .offload
+                .as_ref()
+                .is_some_and(|o| o.tier == OffloadTier::Rds)
+        {
+            e.push(at("gpuMemoryUtilization must be <= 0.85 for the rds tier"));
+        }
+    }
+    for a in &r.extra_args {
+        let flag = a.split('=').next().unwrap_or(a);
+        if SHARED_FLAGS.contains(&flag) {
+            e.push(at(&format!(
+                "extraArgs must not set {flag} (it must be identical on both roles; set it on engine/disaggregation)"
+            )));
+        }
+    }
 }
 
 /// 검증을 통과한 spec의 유효 `modelImpl`(ATOM은 생략 시 `transformers`, 풀링 태스크는 `transformers` 강제).
@@ -477,5 +607,140 @@ compileCache: { size: 100Gi }
             .replace("replicas: 2", "replicas: -1");
         let e = validate(&spec(&many)).unwrap_err();
         assert!(e.len() >= 2, "{e:?}");
+    }
+
+    /// Rebellions 코딩 어시스턴트 기준 설계(MiniMax-M2.7, 4P4D)에서 가져온 P/D CR.
+    pub const PD_MINIMAX: &str = r#"
+servedModelName: minimax-m2.7
+source: { hfId: MiniMaxAI/MiniMax-M2.7, revision: abc123 }
+task: chat
+image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+npu: { product: RBLN-CR13, devicesPerReplica: 4 }
+engine:
+  modelImpl: vllm
+  maxModelLen: 204800
+  blockSize: 4096
+  maxNumBatchedTokens: 512
+  kvCache: { dtype: fp8, prefixCaching: true, subBlockSize: 512 }
+compileCache: { storageClassName: rwx, size: 500Gi }
+disaggregation:
+  prefill: { replicas: 4, parallelism: { pipeline: 4 }, maxNumSeqs: 4 }
+  decode: { replicas: 4, parallelism: { data: 4 }, maxNumSeqs: 1, expertParallel: true }
+  speculativeConfig: '{"method":"eagle3","model":"asherszhang/MiniMax-M2.7-EAGLE3-draft-vocab200k","num_speculative_tokens":3}'
+  rdma: { nicsPerPod: 2 }
+  router:
+    eppImage: ghcr.io/llm-d/llm-d-inference-scheduler:v1.0.0
+    routingSidecarImage: ghcr.io/llm-d/llm-d-routing-sidecar:v1.0.0
+"#;
+
+    #[test]
+    fn pd_reference_design_is_valid() {
+        validate(&spec(PD_MINIMAX)).unwrap();
+    }
+
+    #[test]
+    fn pd_rejections() {
+        let cases: &[(&str, &str, &str)] = &[
+            ("RBLN-CR13", "RBLN-CA25", "RBLN-CR13 + modelImpl vllm"),
+            (
+                "modelImpl: vllm",
+                "modelImpl: transformers",
+                "RBLN-CR13 + modelImpl vllm",
+            ),
+            ("task: chat", "task: embedding", "only task chat"),
+            (
+                "parallelism: { pipeline: 4 }, maxNumSeqs: 4",
+                "parallelism: { pipeline: 4 }, maxNumSeqs: 2",
+                "maxNumSeqs (2) must be >= pipeline (4)",
+            ),
+            (
+                "parallelism: { data: 4 }, maxNumSeqs: 1",
+                "parallelism: { data: 2 }, maxNumSeqs: 1",
+                "must equal npu.devicesPerReplica (4)",
+            ),
+            (
+                "parallelism: { pipeline: 4 }",
+                "parallelism: { pipeline: 2, data: 2 }",
+                "cannot be combined",
+            ),
+            (
+                "decode: { replicas: 4, parallelism: { data: 4 }, maxNumSeqs: 1, expertParallel: true }",
+                "decode: { replicas: 4, parallelism: { data: 4 }, maxNumSeqs: 3 }",
+                "divisible by maxNumSeqs",
+            ),
+            (
+                "parallelism: { pipeline: 4 }, maxNumSeqs: 4 }",
+                "parallelism: { pipeline: 4 }, maxNumSeqs: 4, expertParallel: true }",
+                "prefill.expertParallel",
+            ),
+            ("blockSize: 4096\n", "\n", "blockSize is required"),
+            (
+                "speculativeConfig: '{",
+                "speculativeConfig: 'not-json{",
+                "speculativeConfig must be a JSON object",
+            ),
+            ("nicsPerPod: 2", "nicsPerPod: 0", "nicsPerPod must be >= 1"),
+            (
+                "eppImage: ghcr.io/llm-d/llm-d-inference-scheduler:v1.0.0",
+                "eppImage: ''",
+                "eppImage and routingSidecarImage are required",
+            ),
+            (
+                "routingSidecarImage:",
+                "gatewayClassName: agentgateway\n    routingSidecarImage:",
+                "endpointUrl is required",
+            ),
+        ];
+        for (from, to, want) in cases {
+            let s = with(PD_MINIMAX, from, to);
+            let m = errs(&s);
+            assert!(m.contains(want), "`{from}` → `{to}`: wanted `{want}` in {m}");
+        }
+    }
+
+    #[test]
+    fn pd_decode_expert_parallel_needs_data_parallel_and_shared_flags_are_locked() {
+        let m = errs(&with(
+            PD_MINIMAX,
+            "parallelism: { data: 4 }, maxNumSeqs: 1, expertParallel: true",
+            "parallelism: { tensor: 4 }, maxNumSeqs: 1, expertParallel: true",
+        ));
+        assert!(m.contains("expertParallel requires parallelism.data > 1"), "{m}");
+        for flag in [
+            "--kv-cache-dtype=fp8",
+            "--speculative-config",
+            "--served-model-name",
+            "--block-size",
+        ] {
+            let s = with(
+                PD_MINIMAX,
+                "maxNumSeqs: 1, expertParallel: true }",
+                &format!("maxNumSeqs: 1, expertParallel: true, extraArgs: ['{flag}', x] }}"),
+            );
+            assert!(errs(&s).contains("must not set"), "{flag}");
+        }
+    }
+
+    #[test]
+    fn pd_top_level_overrides_and_rds_prefill_utilization() {
+        let m = errs(&with(
+            PD_MINIMAX,
+            "maxModelLen: 204800",
+            "maxModelLen: 204800\n  maxNumSeqs: 4",
+        ));
+        assert!(m.contains("must be unset with disaggregation"), "{m}");
+        let m = errs(&with(PD_MINIMAX, "compileCache:", "replicas: 3\ncompileCache:"));
+        assert!(m.contains("replicas must be left at 1"), "{m}");
+        let rds = PD_MINIMAX.replace(
+            "kvCache: { dtype: fp8, prefixCaching: true, subBlockSize: 512 }",
+            "kvCache: { dtype: fp8, prefixCaching: true, subBlockSize: 512, offload: { tier: rds } }",
+        );
+        validate(&spec(&rds)).unwrap();
+        let m = errs(&with(
+            &rds,
+            "maxNumSeqs: 4 }",
+            "maxNumSeqs: 4, gpuMemoryUtilization: 0.9 }",
+        ));
+        assert!(m.contains("<= 0.85 for the rds tier"), "{m}");
     }
 }

@@ -106,8 +106,39 @@ impl HealthAwareEndpointRouter {
     }
 }
 
+impl HealthAwareEndpointRouter {
+    /// P/D 분리 모델: 풀(llm-d EPP 앞단 Gateway)을 하나의 논리 엔드포인트로 취급한다.
+    /// prefill 역할 또는 decode 역할이 통째로 `CIRCUIT_OPEN`(또는 스냅샷 부재)이면 풀이 차단된 것이다.
+    /// 일부 Pod만 차단된 경우는 EPP가 알아서 우회하므로 풀을 유지한다.
+    fn pick_pool(&self, model: &ModelSpec, url: &str) -> Option<Picked> {
+        let views = self.table.views_for_model(&model.name);
+        let role_up = |role: ServingRole| {
+            views
+                .iter()
+                .any(|v| v.snapshot.serving_role == role && v.state != RoutingState::CircuitOpen)
+        };
+        if !(role_up(ServingRole::Prefill) && role_up(ServingRole::Decode)) {
+            return None;
+        }
+        let id = format!("pool:{}", model.name);
+        Some(Picked {
+            endpoint: Endpoint {
+                id: id.clone(),
+                base_url: url.to_string(),
+                pool: "pd".to_string(),
+            },
+            guard: Some(Box::new(self.track(&id))),
+            mode: "pool",
+            prefix_hash: None,
+        })
+    }
+}
+
 impl EndpointRouter for HealthAwareEndpointRouter {
     fn pick(&self, model: &ModelSpec, req: &CanonicalRequest) -> Option<Picked> {
+        if let Some(url) = &model.pool_endpoint {
+            return self.pick_pool(model, url);
+        }
         let cands = self.candidates(&model.name);
         if cands.is_empty() {
             return None;
@@ -166,6 +197,7 @@ mod tests {
             max_model_len: 8192,
             sub_block_size: Some(8),
             mm_limits: None,
+            pool_endpoint: None,
         }
     }
 
@@ -410,5 +442,79 @@ mod tests {
         ]);
         assert_eq!(table.state_of("pod-a"), Some(RoutingState::CircuitOpen));
         assert_eq!(picks(&r), BTreeSet::from(["pod-b".to_string()]));
+    }
+
+    fn pd_snaps(
+        prefill: &[(&str, RoutingState)],
+        decode: &[(&str, RoutingState)],
+    ) -> Vec<nopsy_common::NpuEndpointHealthSnapshot> {
+        let mut v = Vec::new();
+        for (role, list) in [(ServingRole::Prefill, prefill), (ServingRole::Decode, decode)] {
+            for (id, st) in list {
+                let mut s = snap(id, "m", *st, 0, 0.0, NOW);
+                s.serving_role = role;
+                v.push(s);
+            }
+        }
+        v
+    }
+
+    fn pool_spec() -> ModelSpec {
+        ModelSpec {
+            pool_endpoint: Some("http://pool.example:80".into()),
+            ..spec(Task::Chat)
+        }
+    }
+
+    #[test]
+    fn pd_pool_is_one_logical_endpoint_and_survives_partial_failure() {
+        use RoutingState::*;
+        let (r, table, _) = router(pd_snaps(
+            &[("p0", Healthy), ("p1", Healthy)],
+            &[("d0", Healthy), ("d1", Healthy)],
+        ));
+        let q = chat(&system_prompt(1), 1);
+        let p = r.pick(&pool_spec(), &q).expect("pool");
+        assert_eq!(p.endpoint.base_url, "http://pool.example:80");
+        assert_eq!(p.mode, "pool");
+        // 같은 풀을 가리키므로 개별 Pod가 아닌 풀 하나의 in-flight만 센다.
+        let p2 = r.pick(&pool_spec(), &q).unwrap();
+        assert_eq!(p.endpoint.id, p2.endpoint.id);
+        // 일부 Pod 차단: 풀 유지.
+        table.replace_snapshots(pd_snaps(
+            &[("p0", CircuitOpen), ("p1", Healthy)],
+            &[("d0", CircuitOpen), ("d1", Degraded)],
+        ));
+        assert!(r.pick(&pool_spec(), &q).is_some());
+    }
+
+    #[test]
+    fn pd_pool_opens_when_a_whole_role_is_down_or_missing() {
+        use RoutingState::*;
+        let q = chat(&system_prompt(1), 1);
+        let (r, table, _) = router(pd_snaps(
+            &[("p0", CircuitOpen), ("p1", CircuitOpen)],
+            &[("d0", Healthy)],
+        ));
+        assert!(r.pick(&pool_spec(), &q).is_none(), "prefill 전멸");
+        table.replace_snapshots(pd_snaps(&[("p0", Healthy)], &[("d0", CircuitOpen)]));
+        assert!(r.pick(&pool_spec(), &q).is_none(), "decode 전멸");
+        table.replace_snapshots(pd_snaps(&[("p0", Healthy)], &[]));
+        assert!(r.pick(&pool_spec(), &q).is_none(), "decode 스냅샷 없음");
+        table.replace_snapshots(pd_snaps(&[("p0", Healthy)], &[("d0", Healthy)]));
+        assert!(r.pick(&pool_spec(), &q).is_some(), "복구");
+        // 긴급 서킷 이벤트로 decode 전멸 → 즉시 차단.
+        table.apply_circuit_event(CircuitEvent {
+            endpoint_id: "d0".into(),
+            reason: "TDR_EVENT".into(),
+            at_unix_ms: NOW + 1,
+        });
+        assert!(r.pick(&pool_spec(), &q).is_none());
+    }
+
+    #[test]
+    fn agg_endpoints_do_not_make_a_pd_pool_routable() {
+        let (r, _, _) = router(vec![healthy("a", 0, 0.0)]);
+        assert!(r.pick(&pool_spec(), &chat(&system_prompt(1), 1)).is_none());
     }
 }

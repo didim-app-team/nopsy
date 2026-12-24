@@ -1,0 +1,29 @@
+# RBLN-CR13 vLLM MoE P/D 분리 서빙(4P4D): prefill PP4 / decode DP4+EP, NIXL(RoCE) KV 전송, llm-d EPP 라우팅.
+# 이미지 태그·EPP/sidecar 이미지는 기준 설계에서 가져온 자리표시자다 — 배포 전에 실제 값으로 교체한다.
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata:
+  name: minimax-m2-7
+  namespace: nopsy-serving
+spec:
+  servedModelName: minimax-m2.7
+  source: { hfId: MiniMaxAI/MiniMax-M2.7, revision: 0123456789abcdef0123456789abcdef01234567 }
+  task: chat
+  modalities: [text]
+  image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+  npu: { product: RBLN-CR13, devicesPerReplica: 4 }
+  engine:
+    modelImpl: vllm
+    maxModelLen: 204800
+    blockSize: 4096
+    maxNumBatchedTokens: 512
+    kvCache: { dtype: fp8, prefixCaching: true, subBlockSize: 512 }
+  compileCache: { storageClassName: rwx, size: 500Gi }
+  disaggregation:
+    prefill: { replicas: 4, parallelism: { pipeline: 4 }, maxNumSeqs: 4 }
+    decode: { replicas: 4, parallelism: { data: 4 }, maxNumSeqs: 1, expertParallel: true }
+    speculativeConfig: '{"method":"eagle3","model":"asherszhang/MiniMax-M2.7-EAGLE3-draft-vocab200k","num_speculative_tokens":3}'
+    rdma: { nicsPerPod: 2 }
+    router:
+      eppImage: ghcr.io/llm-d/llm-d-inference-scheduler:v1.0.0
+      routingSidecarImage: ghcr.io/llm-d/llm-d-routing-sidecar:v1.0.0

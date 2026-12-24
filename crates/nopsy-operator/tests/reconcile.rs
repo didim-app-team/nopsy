@@ -413,3 +413,111 @@ async fn scaling_replicas_updates_deployment_without_new_warmup() {
     assert_eq!(phase(&fake), "WarmingUp");
     let _ = Phase::Ready;
 }
+
+const PD_CR_PATH: &str = "/apis/nopsy.ai/v1alpha1/namespaces/nopsy-serving/nopsymodels/minimax";
+const PD_APPS: &str = "/apis/apps/v1/namespaces/nopsy-serving/deployments";
+const PD_JOBS: &str = "/apis/batch/v1/namespaces/nopsy-serving/jobs";
+
+fn pd_cr() -> Value {
+    let mut v = cr_json(json!({}));
+    v["metadata"]["name"] = json!("minimax");
+    v["spec"] = serde_yaml::from_str(
+        r#"
+servedModelName: minimax-m2.7
+source: { hfId: MiniMaxAI/MiniMax-M2.7, revision: abc123 }
+task: chat
+image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+npu: { product: RBLN-CR13, devicesPerReplica: 4 }
+engine: { modelImpl: vllm, maxModelLen: 8192, blockSize: 4096, maxNumBatchedTokens: 512 }
+compileCache: { storageClassName: rwx, size: 100Gi }
+disaggregation:
+  prefill: { replicas: 2, parallelism: { pipeline: 4 }, maxNumSeqs: 4 }
+  decode: { replicas: 3, parallelism: { data: 4 }, maxNumSeqs: 1, expertParallel: true }
+  router: { eppImage: epp:1, routingSidecarImage: sidecar:1 }
+"#,
+    )
+    .unwrap();
+    v
+}
+
+fn pd_warmups(fake: &Fake) -> Vec<String> {
+    fake.0
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .filter(|k| k.starts_with(PD_JOBS) && k.contains("-warmup-"))
+        .cloned()
+        .collect()
+}
+
+#[tokio::test]
+async fn pd_roles_warm_up_independently_then_roll_out_and_pool_is_cataloged() {
+    let fake = Fake::default();
+    fake.put(PD_CR_PATH, pd_cr());
+    let client = fake.client();
+    let cur = || async { serde_json::from_value::<NopsyModel>(fake.get(PD_CR_PATH).unwrap()).unwrap() };
+    reconcile_once(&cur().await, &client).await.unwrap();
+    // 두 역할의 Warm-up이 각각 만들어지고, 라우터 리소스(InferencePool 등)도 적용된다. Deployment는 아직 없다.
+    let jobs = pd_warmups(&fake);
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    for (kind, name) in [
+        ("inferencepools", "minimax"),
+        ("gateways", "minimax-gateway"),
+        ("httproutes", "minimax"),
+    ] {
+        assert!(
+            fake.0
+                .lock()
+                .unwrap()
+                .objects
+                .keys()
+                .any(|k| k.ends_with(&format!("/{kind}/{name}"))),
+            "{kind}"
+        );
+    }
+    assert!(fake.get(&format!("{PD_APPS}/minimax-prefill")).is_none());
+    assert_eq!(fake.get(PD_CR_PATH).unwrap()["status"]["phase"], "WarmingUp");
+
+    // prefill만 Warm-up 성공 → prefill Deployment만 롤아웃(decode는 대기).
+    let pj = jobs.iter().find(|k| k.contains("-prefill-warmup-")).unwrap().clone();
+    fake.0.lock().unwrap().objects.get_mut(&pj).unwrap()["status"] = json!({"succeeded": 1});
+    reconcile_once(&cur().await, &client).await.unwrap();
+    let pre = fake
+        .get(&format!("{PD_APPS}/minimax-prefill"))
+        .expect("prefill rollout");
+    assert_eq!(pre["spec"]["replicas"], 2);
+    assert!(fake.get(&format!("{PD_APPS}/minimax-decode")).is_none());
+
+    // decode도 성공 → 두 Deployment. 한쪽만 Ready면 전체는 Ready가 아니다.
+    let dj = pd_warmups(&fake)
+        .into_iter()
+        .find(|k| k.contains("-decode-warmup-"))
+        .unwrap();
+    fake.0.lock().unwrap().objects.get_mut(&dj).unwrap()["status"] = json!({"succeeded": 1});
+    reconcile_once(&cur().await, &client).await.unwrap();
+    let dec = fake.get(&format!("{PD_APPS}/minimax-decode")).expect("decode rollout");
+    assert_eq!(dec["spec"]["replicas"], 3);
+    let ready = |mut d: Value, n: i64| {
+        d["status"] = json!({"readyReplicas": n, "updatedReplicas": n, "replicas": n});
+        d
+    };
+    fake.put(&format!("{PD_APPS}/minimax-prefill"), ready(pre.clone(), 2));
+    fake.put(&format!("{PD_APPS}/minimax-decode"), ready(dec.clone(), 1));
+    reconcile_once(&cur().await, &client).await.unwrap();
+    let st = fake.get(PD_CR_PATH).unwrap()["status"].clone();
+    assert_eq!(st["phase"], "WarmingUp");
+    assert_eq!(st["readyReplicas"], 1);
+    fake.put(&format!("{PD_APPS}/minimax-decode"), ready(dec, 3));
+    reconcile_once(&cur().await, &client).await.unwrap();
+    assert_eq!(fake.get(PD_CR_PATH).unwrap()["status"]["phase"], "Ready");
+    let cat = fake.get(CM).unwrap()["data"]["models.yaml"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let models = nopsy_operator::catalog::from_yaml(&cat);
+    assert_eq!(
+        models[0].pool_endpoint.as_deref(),
+        Some("http://minimax-gateway-istio.nopsy-serving.svc.cluster.local:80")
+    );
+}

@@ -1,3 +1,19 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: exaone-3.5-32b
+  name: exaone-3-5-32b-compile-cache
+  namespace: nopsy-serving
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 200Gi
+  storageClassName: rwx
+---
 apiVersion: resource.k8s.io/v1
 kind: ResourceClaimTemplate
 metadata:
@@ -28,22 +44,6 @@ spec:
           - cel:
               expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CA25"
         name: npu
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  labels:
-    app.kubernetes.io/managed-by: nopsy-operator
-    nopsy.ai/model: exaone-3.5-32b
-  name: exaone-3-5-32b-compile-cache
-  namespace: nopsy-serving
-spec:
-  accessModes:
-  - ReadWriteMany
-  resources:
-    requests:
-      storage: 200Gi
-  storageClassName: rwx
 ---
 apiVersion: batch/v1
 kind: Job

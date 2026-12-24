@@ -272,3 +272,67 @@ async fn models_lists_virtual_models_allowed_for_the_key() {
         (json!(true), json!("chat"))
     );
 }
+
+#[tokio::test]
+async fn pd_pool_is_called_as_one_endpoint_and_full_role_outage_falls_back_to_next_tier() {
+    let (pool, plog) = mock(200).await;
+    let (s, slog) = mock(200).await;
+    let table = Arc::new(HealthTable::new(system_clock()));
+    let snap = |id: &str, model: &str, a: SocketAddr, role: ServingRole, st: RoutingState| NpuEndpointHealthSnapshot {
+        endpoint_id: id.into(),
+        node_name: "n".into(),
+        pod_name: id.into(),
+        model_name: model.into(),
+        serving_role: role,
+        // P/D Pod의 개별 주소는 게이트웨이가 직접 쓰지 않는다(풀 URL만 사용).
+        backend_endpoint: format!("http://{a}"),
+        npu_product: "RBLN-CR13".into(),
+        model_impl: "vllm".into(),
+        allocated_devices: vec![],
+        vllm_queue_waiting: 0,
+        vllm_kv_cache_usage_pct: 0.0,
+        routing_state: st,
+        weight_multiplier: st.weight_multiplier(),
+        updated_at_unix_ms: (system_clock())(),
+    };
+    let dead = dead_addr().await;
+    let snaps = |decode: RoutingState| {
+        vec![
+            snap("p0", "primary", dead, ServingRole::Prefill, RoutingState::Healthy),
+            snap("d0", "primary", dead, ServingRole::Decode, decode),
+            snap("pod-s", "secondary", s, ServingRole::Agg, RoutingState::Healthy),
+        ]
+    };
+    table.replace_snapshots(snaps(RoutingState::Healthy));
+    let mut models: Vec<ModelSpec> = serde_yaml::from_str(MODELS).unwrap();
+    models[0].pool_endpoint = Some(format!("http://{pool}"));
+    let virtuals = serde_yaml::from_str::<VirtualModelsFile>(VIRTUALS)
+        .unwrap()
+        .virtual_models;
+    let mut k = key();
+    k.allowed_models = vec!["auto".into()];
+    let state = AppState::new(
+        Arc::new(StaticKeyStore::new(vec![k])),
+        Arc::new(CatalogRouter::try_new(models, virtuals).unwrap()),
+        Arc::new(HealthAwareEndpointRouter::new(table.clone())),
+        Arc::new(AllowAllGuardrail),
+    );
+    let app = nopsy_gateway::build_router(state.clone());
+
+    let r = send(&app, post_json("/v1/chat/completions", Some(TOKEN), chat("auto"))).await;
+    assert_eq!(
+        (r.status.as_u16(), r.headers["x-nopsy-resolved-model"].to_str().unwrap()),
+        (200, "primary")
+    );
+    assert_eq!(plog.lock().unwrap().len(), 1, "풀 URL로 호출");
+
+    // decode 역할이 전멸하면 풀이 CIRCUIT_OPEN → 호출 없이 다음 티어.
+    table.replace_snapshots(snaps(RoutingState::CircuitOpen));
+    let r = send(&app, post_json("/v1/chat/completions", Some(TOKEN), chat("auto"))).await;
+    assert_eq!(
+        (r.status.as_u16(), r.headers["x-nopsy-resolved-model"].to_str().unwrap()),
+        (200, "secondary")
+    );
+    assert_eq!(plog.lock().unwrap().len(), 1);
+    assert_eq!(slog.lock().unwrap().len(), 1);
+}

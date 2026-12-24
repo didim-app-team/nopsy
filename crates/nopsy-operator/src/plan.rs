@@ -115,6 +115,31 @@ pub fn plan(hash: &str, replicas: i32, obs: &Observed) -> Plan {
     }
 }
 
+fn rank(p: Phase) -> u8 {
+    match p {
+        Phase::Degraded => 3,
+        Phase::WarmingUp => 2,
+        Phase::Pending => 1,
+        _ => 0,
+    }
+}
+
+/// 역할(Deployment 단위)별 계획의 status를 하나로 합친다: 가장 나쁜 단계를 대표로 삼고
+/// `readyReplicas`는 역할 중 최소값(P/D는 두 역할이 모두 서빙해야 의미가 있다).
+pub fn merge(plans: &[Plan]) -> NopsyModelStatus {
+    let worst = plans
+        .iter()
+        .max_by_key(|p| rank(p.status.phase))
+        .expect("at least one unit");
+    let mut st = worst.status.clone();
+    st.ready_replicas = plans.iter().map(|p| p.status.ready_replicas).min().unwrap_or(0);
+    let hashes: Vec<_> = plans.iter().map(|p| p.status.observed_spec_hash.clone()).collect();
+    if hashes.iter().any(|h| h != &hashes[0]) {
+        st.observed_spec_hash = None;
+    }
+    st
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +212,21 @@ mod tests {
         let p = plan(H, 1, &obs(Some(JobState::Failed("x".into())), None));
         let ready = p.status.conditions.iter().find(|c| c.type_ == "Ready").unwrap();
         assert_eq!(ready.status, "False");
+    }
+
+    #[test]
+    fn merge_takes_worst_phase_and_min_ready() {
+        let ready = plan(H, 4, &obs(None, dep(H, 4)));
+        let warming = plan(H, 4, &obs(None, dep(H, 1)));
+        let m = merge(&[ready.clone(), warming.clone()]);
+        assert_eq!(m.phase, Phase::WarmingUp);
+        assert_eq!(m.ready_replicas, 1);
+        assert_eq!(merge(&[ready.clone(), ready.clone()]).phase, Phase::Ready);
+        let degraded = plan(H, 4, &obs(Some(JobState::Failed("x".into())), dep("old", 4)));
+        let m = merge(&[warming, degraded, ready]);
+        assert_eq!(m.phase, Phase::Degraded);
+        assert!(m.message.unwrap().contains("warm-up failed"));
+        // 역할마다 서빙 중인 해시가 다르면 확정하지 않는다.
+        assert_eq!(m.observed_spec_hash, None);
     }
 }

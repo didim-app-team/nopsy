@@ -235,6 +235,90 @@ fn default_replicas() -> i32 {
     1
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_gateway_class() -> String {
+    "istio".into()
+}
+
+fn default_non_cached_tokens() -> u32 {
+    1
+}
+
+/// P/D 분리의 한 역할(prefill 또는 decode). 두 역할은 같은 모델·이미지·`blockSize`·KV dtype을 공유한다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleSpec {
+    #[serde(default = "default_replicas")]
+    pub replicas: i32,
+    pub parallelism: Parallelism,
+    pub max_num_seqs: u32,
+    /// decode 전용(`parallelism.data > 1` 필요).
+    #[serde(default)]
+    pub expert_parallel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_memory_utilization: Option<f32>,
+    /// 역할별 추가 인자. 두 역할이 일치해야 하는 플래그(`--model*`·`--kv-cache-dtype`·`--speculative-config` 등)는 금지.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Rdma {
+    /// Pod당 dranet RoCE NIC 수(기준 설계: 활성 1 + 대기 1 = 2).
+    #[serde(default = "one")]
+    pub nics_per_pod: u32,
+    /// NPU와 NIC를 같은 NUMA 노드에서 할당(`resource.kubernetes.io/numaNode`).
+    #[serde(default = "default_true")]
+    pub same_numa: bool,
+}
+
+impl Default for Rdma {
+    fn default() -> Self {
+        Self {
+            nics_per_pod: 1,
+            same_numa: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Router {
+    /// llm-d Endpoint Picker(EPP) 이미지.
+    pub epp_image: String,
+    /// llm-d routing sidecar 이미지(decode Pod).
+    pub routing_sidecar_image: String,
+    #[serde(default = "default_gateway_class")]
+    pub gateway_class_name: String,
+    /// `gateway`가 호출할 풀 진입점 URL. `istio`가 아니면 필수(기본: `http://<cr>-gateway-istio.<ns>.svc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    /// `prefix-based-pd-decider.nonCachedTokens`: 캐시되지 않은 토큰이 이 값 미만이면 prefill을 생략.
+    #[serde(default = "default_non_cached_tokens")]
+    pub non_cached_tokens: u32,
+}
+
+/// P/D 분리 서빙(`RBLN-CR13` + `vllm`, M6). 지정하면 `replicas`·`engine.parallelism`·`engine.maxNumSeqs`는 쓰지 않는다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Disaggregation {
+    pub prefill: RoleSpec,
+    pub decode: RoleSpec,
+    /// `--speculative-config` JSON. 두 역할에 같은 값이 들어간다(EAGLE-3는 prefill에도 필요).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative_config: Option<String>,
+    #[serde(default)]
+    pub rdma: Rdma,
+    /// `RblnNixlConnector` `chunk_mode`(양 역할 동일).
+    #[serde(default)]
+    pub chunk_mode: bool,
+    pub router: Router,
+}
+
 #[derive(CustomResource, Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "nopsy.ai",
@@ -262,6 +346,8 @@ pub struct NopsyModelSpec {
     pub compile_cache: CompileCache,
     #[serde(default)]
     pub resources: Resources,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disaggregation: Option<Disaggregation>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

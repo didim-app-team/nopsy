@@ -1,0 +1,941 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-compile-cache
+  namespace: nopsy-serving
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 500Gi
+  storageClassName: rwx
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-prefill-npu
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  spec:
+    devices:
+      constraints:
+      - matchAttribute: resource.kubernetes.io/numaNode
+        requests:
+        - npu
+        - nic
+      requests:
+      - exactly:
+          allocationMode: ExactCount
+          count: 4
+          deviceClassName: npu.rebellions.ai
+          selectors:
+          - cel:
+              expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CR13"
+        name: npu
+      - exactly:
+          allocationMode: ExactCount
+          count: 2
+          deviceClassName: dranet
+          selectors:
+          - cel:
+              expression: device.attributes["dra.net"].rdma == true
+        name: nic
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+    nopsy.ai/role: warmup
+    nopsy.ai/spec-hash: 674831e38dcf6ba7
+  name: minimax-m2-7-prefill-warmup-674831e3
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: minimax-m2-7
+        app.kubernetes.io/managed-by: nopsy-operator
+        nopsy.ai/role: warmup
+    spec:
+      containers:
+      - args:
+        - serve
+        - MiniMaxAI/MiniMax-M2.7
+        - --served-model-name
+        - minimax-m2.7
+        - --revision
+        - 0123456789abcdef0123456789abcdef01234567
+        - --model-impl
+        - vllm
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8000'
+        - --max-model-len
+        - '204800'
+        - --block-size
+        - '4096'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '4'
+        - --rbln-num-devices-per-local-rank
+        - '1'
+        - --pipeline-parallel-size
+        - '4'
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '512'
+        - --kv-cache-dtype
+        - fp8
+        - --kv-transfer-config
+        - '{"kv_buffer_device":"rbln","kv_connector":"RblnNixlConnector","kv_role":"kv_both"}'
+        - --speculative-config
+        - '{"method":"eagle3","model":"asherszhang/MiniMax-M2.7-EAGLE3-draft-vocab200k","num_speculative_tokens":3}'
+        - --kv-events-config
+        - '{"enable_kv_cache_events":true,"endpoint":"tcp://*:5556","publisher":"zmq","topic":"kv@$(POD_IP):8000@minimax-m2.7"}'
+        command:
+        - /bin/sh
+        - -c
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm-warmup
+        env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+          value: $(POD_IP)
+        - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+          value: '5600'
+        image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8000
+          name: http
+        resources:
+          claims:
+          - name: npu
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: minimax-m2-7-prefill-npu
+      restartPolicy: Never
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: minimax-m2-7-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    llm-d.ai/role: prefill
+    nopsy.ai/model: minimax-m2.7
+    nopsy.ai/role: prefill
+  name: minimax-m2-7-prefill
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: minimax-m2-7
+      app.kubernetes.io/managed-by: nopsy-operator
+      llm-d.ai/role: prefill
+      nopsy.ai/model: minimax-m2.7
+      nopsy.ai/role: prefill
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      annotations:
+        nopsy.ai/spec-hash: 674831e38dcf6ba7115f110e2edc132301ecf12d08b4a26e1a0375276a7c9e63
+      labels:
+        app.kubernetes.io/instance: minimax-m2-7
+        app.kubernetes.io/managed-by: nopsy-operator
+        llm-d.ai/role: prefill
+        nopsy.ai/model: minimax-m2.7
+        nopsy.ai/role: prefill
+    spec:
+      containers:
+      - args:
+        - serve
+        - MiniMaxAI/MiniMax-M2.7
+        - --served-model-name
+        - minimax-m2.7
+        - --revision
+        - 0123456789abcdef0123456789abcdef01234567
+        - --model-impl
+        - vllm
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8000'
+        - --max-model-len
+        - '204800'
+        - --block-size
+        - '4096'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '4'
+        - --rbln-num-devices-per-local-rank
+        - '1'
+        - --pipeline-parallel-size
+        - '4'
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '512'
+        - --kv-cache-dtype
+        - fp8
+        - --kv-transfer-config
+        - '{"kv_buffer_device":"rbln","kv_connector":"RblnNixlConnector","kv_role":"kv_both"}'
+        - --speculative-config
+        - '{"method":"eagle3","model":"asherszhang/MiniMax-M2.7-EAGLE3-draft-vocab200k","num_speculative_tokens":3}'
+        - --kv-events-config
+        - '{"enable_kv_cache_events":true,"endpoint":"tcp://*:5556","publisher":"zmq","topic":"kv@$(POD_IP):8000@minimax-m2.7"}'
+        command:
+        - vllm
+        env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+          value: $(POD_IP)
+        - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+          value: '5600'
+        image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8000
+          name: http
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        resources:
+          claims:
+          - name: npu
+        startupProbe:
+          failureThreshold: 360
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: minimax-m2-7-prefill-npu
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: minimax-m2-7-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-decode-npu
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  spec:
+    devices:
+      constraints:
+      - matchAttribute: resource.kubernetes.io/numaNode
+        requests:
+        - npu
+        - nic
+      requests:
+      - exactly:
+          allocationMode: ExactCount
+          count: 4
+          deviceClassName: npu.rebellions.ai
+          selectors:
+          - cel:
+              expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CR13"
+        name: npu
+      - exactly:
+          allocationMode: ExactCount
+          count: 2
+          deviceClassName: dranet
+          selectors:
+          - cel:
+              expression: device.attributes["dra.net"].rdma == true
+        name: nic
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  labels:
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+    nopsy.ai/role: warmup
+    nopsy.ai/spec-hash: 674831e38dcf6ba7
+  name: minimax-m2-7-decode-warmup-674831e3
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  backoffLimit: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: minimax-m2-7
+        app.kubernetes.io/managed-by: nopsy-operator
+        nopsy.ai/role: warmup
+    spec:
+      containers:
+      - args:
+        - serve
+        - MiniMaxAI/MiniMax-M2.7
+        - --served-model-name
+        - minimax-m2.7
+        - --revision
+        - 0123456789abcdef0123456789abcdef01234567
+        - --model-impl
+        - vllm
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8200'
+        - --max-model-len
+        - '204800'
+        - --block-size
+        - '4096'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '1'
+        - --rbln-num-devices-per-local-rank
+        - '1'
+        - --data-parallel-size
+        - '4'
+        - --enable-expert-parallel
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '512'
+        - --kv-cache-dtype
+        - fp8
+        - --kv-transfer-config
+        - '{"kv_buffer_device":"rbln","kv_connector":"RblnNixlConnector","kv_role":"kv_both"}'
+        - --speculative-config
+        - '{"method":"eagle3","model":"asherszhang/MiniMax-M2.7-EAGLE3-draft-vocab200k","num_speculative_tokens":3}'
+        - --kv-events-config
+        - '{"enable_kv_cache_events":true,"endpoint":"tcp://*:5556","publisher":"zmq","topic":"kv@$(POD_IP):8000@minimax-m2.7"}'
+        command:
+        - /bin/sh
+        - -c
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8200/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm-warmup
+        env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+          value: $(POD_IP)
+        - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+          value: '5600'
+        image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8200
+          name: http
+        resources:
+          claims:
+          - name: npu
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: minimax-m2-7-decode-npu
+      restartPolicy: Never
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: minimax-m2-7-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    llm-d.ai/role: decode
+    nopsy.ai/model: minimax-m2.7
+    nopsy.ai/role: decode
+  name: minimax-m2-7-decode
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: minimax-m2-7
+      app.kubernetes.io/managed-by: nopsy-operator
+      llm-d.ai/role: decode
+      nopsy.ai/model: minimax-m2.7
+      nopsy.ai/role: decode
+  strategy:
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate
+  template:
+    metadata:
+      annotations:
+        nopsy.ai/spec-hash: 674831e38dcf6ba7115f110e2edc132301ecf12d08b4a26e1a0375276a7c9e63
+      labels:
+        app.kubernetes.io/instance: minimax-m2-7
+        app.kubernetes.io/managed-by: nopsy-operator
+        llm-d.ai/role: decode
+        nopsy.ai/model: minimax-m2.7
+        nopsy.ai/role: decode
+    spec:
+      containers:
+      - args:
+        - serve
+        - MiniMaxAI/MiniMax-M2.7
+        - --served-model-name
+        - minimax-m2.7
+        - --revision
+        - 0123456789abcdef0123456789abcdef01234567
+        - --model-impl
+        - vllm
+        - --host
+        - 0.0.0.0
+        - --port
+        - '8200'
+        - --max-model-len
+        - '204800'
+        - --block-size
+        - '4096'
+        - --max-num-batched-tokens
+        - '512'
+        - --max-num-seqs
+        - '1'
+        - --rbln-num-devices-per-local-rank
+        - '1'
+        - --data-parallel-size
+        - '4'
+        - --enable-expert-parallel
+        - --enable-prefix-caching
+        - --rbln-sub-block-size
+        - '512'
+        - --kv-cache-dtype
+        - fp8
+        - --kv-transfer-config
+        - '{"kv_buffer_device":"rbln","kv_connector":"RblnNixlConnector","kv_role":"kv_both"}'
+        - --speculative-config
+        - '{"method":"eagle3","model":"asherszhang/MiniMax-M2.7-EAGLE3-draft-vocab200k","num_speculative_tokens":3}'
+        - --kv-events-config
+        - '{"enable_kv_cache_events":true,"endpoint":"tcp://*:5556","publisher":"zmq","topic":"kv@$(POD_IP):8000@minimax-m2.7"}'
+        command:
+        - vllm
+        env:
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: VLLM_CACHE_ROOT
+          value: /cache/vllm
+        - name: HF_HOME
+          value: /cache/hf
+        - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+          value: $(POD_IP)
+        - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+          value: '5600'
+        image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        name: vllm
+        ports:
+        - containerPort: 8200
+          name: http
+        readinessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8200
+          periodSeconds: 10
+        resources:
+          claims:
+          - name: npu
+        startupProbe:
+          failureThreshold: 360
+          httpGet:
+            path: /health
+            port: 8200
+          periodSeconds: 10
+        volumeMounts:
+        - mountPath: /cache
+          name: compile-cache
+        - mountPath: /dev/shm
+          name: dshm
+      - args:
+        - --port=8000
+        - --vllm-port=8200
+        - --connector=nixlv2
+        - --secure-proxy=false
+        image: ghcr.io/llm-d/llm-d-routing-sidecar:v1.0.0
+        name: routing-sidecar
+        ports:
+        - containerPort: 8000
+          name: pool
+        readinessProbe:
+          periodSeconds: 10
+          tcpSocket:
+            port: 8000
+      resourceClaims:
+      - name: npu
+        resourceClaimTemplateName: minimax-m2-7-decode-npu
+      volumes:
+      - name: compile-cache
+        persistentVolumeClaim:
+          claimName: minimax-m2-7-compile-cache
+      - emptyDir:
+          medium: Memory
+        name: dshm
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/component: epp
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-epp
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  labels:
+    app.kubernetes.io/component: epp
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-epp
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+rules:
+- apiGroups:
+  - ''
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - inference.networking.k8s.io
+  - inference.networking.x-k8s.io
+  resources:
+  - inferencepools
+  - inferenceobjectives
+  - inferencemodelrewrites
+  verbs:
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ''
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/component: epp
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-epp
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: minimax-m2-7-epp
+subjects:
+- kind: ServiceAccount
+  name: minimax-m2-7-epp
+  namespace: nopsy-serving
+---
+apiVersion: v1
+data:
+  epp.yaml: |
+    apiVersion: llm-d.ai/v1
+    kind: EndpointPickerConfig
+    plugins:
+      - type: prefill-filter
+      - type: decode-filter
+      - type: approx-prefix-cache-producer
+        parameters:
+          autoTune: true
+          blockSizeTokens: 512
+          lruCapacityPerServer: 1024
+          maxPrefixTokensToMatch: 204800
+      - type: prefix-cache-scorer
+      - type: queue-scorer
+      - type: max-score-picker
+      - type: prefix-based-pd-decider
+        parameters:
+          nonCachedTokens: 1
+      - type: disagg-profile-handler
+        parameters:
+          deciders:
+            prefill: prefix-based-pd-decider
+    schedulingProfiles:
+      - name: prefill
+        plugins:
+          - pluginRef: prefill-filter
+          - pluginRef: max-score-picker
+          - pluginRef: prefix-cache-scorer
+            weight: 2
+          - pluginRef: queue-scorer
+            weight: 1
+      - name: decode
+        plugins:
+          - pluginRef: decode-filter
+          - pluginRef: max-score-picker
+          - pluginRef: prefix-cache-scorer
+            weight: 2
+          - pluginRef: queue-scorer
+            weight: 1
+kind: ConfigMap
+metadata:
+  labels:
+    app.kubernetes.io/component: epp
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-epp-config
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  labels:
+    app.kubernetes.io/component: epp
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-epp
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/component: epp
+      app.kubernetes.io/instance: minimax-m2-7
+      app.kubernetes.io/managed-by: nopsy-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/component: epp
+        app.kubernetes.io/instance: minimax-m2-7
+        app.kubernetes.io/managed-by: nopsy-operator
+    spec:
+      containers:
+      - args:
+        - --pool-name
+        - minimax-m2-7
+        - --pool-namespace
+        - nopsy-serving
+        - --config-file
+        - /config/epp.yaml
+        - --grpc-port
+        - '9002'
+        - --grpc-health-port
+        - '9003'
+        image: ghcr.io/llm-d/llm-d-inference-scheduler:v1.0.0
+        livenessProbe:
+          grpc:
+            port: 9003
+            service: inference-extension
+          periodSeconds: 10
+        name: epp
+        ports:
+        - containerPort: 9002
+          name: grpc
+        - containerPort: 9003
+          name: health
+        - containerPort: 9090
+          name: metrics
+        readinessProbe:
+          grpc:
+            port: 9003
+            service: inference-extension
+          periodSeconds: 2
+        volumeMounts:
+        - mountPath: /config
+          name: config
+          readOnly: true
+      serviceAccountName: minimax-m2-7-epp
+      volumes:
+      - configMap:
+          name: minimax-m2-7-epp-config
+        name: config
+---
+apiVersion: v1
+kind: Service
+metadata:
+  labels:
+    app.kubernetes.io/component: epp
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-epp
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  ports:
+  - appProtocol: http2
+    name: grpc-ext-proc
+    port: 9002
+    targetPort: 9002
+  selector:
+    app.kubernetes.io/component: epp
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+---
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  labels:
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  endpointPickerRef:
+    failureMode: FailOpen
+    kind: Service
+    name: minimax-m2-7-epp
+    port:
+      number: 9002
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: minimax-m2-7
+      app.kubernetes.io/managed-by: nopsy-operator
+      nopsy.ai/model: minimax-m2.7
+  targetPorts:
+  - number: 8000
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  labels:
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-gateway
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  gatewayClassName: istio
+  listeners:
+  - allowedRoutes:
+      namespaces:
+        from: Same
+    name: http
+    port: 80
+    protocol: HTTP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  labels:
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  parentRefs:
+  - name: minimax-m2-7-gateway
+  rules:
+  - backendRefs:
+    - group: inference.networking.k8s.io
+      kind: InferencePool
+      name: minimax-m2-7
+    matches:
+    - path:
+        type: PathPrefix
+        value: /
+    timeouts:
+      backendRequest: 0s
+      request: 0s
+---
+apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  labels:
+    app.kubernetes.io/component: epp
+    app.kubernetes.io/instance: minimax-m2-7
+    app.kubernetes.io/managed-by: nopsy-operator
+    nopsy.ai/model: minimax-m2.7
+  name: minimax-m2-7-epp
+  namespace: nopsy-serving
+  ownerReferences:
+  - apiVersion: nopsy.ai/v1alpha1
+    controller: true
+    kind: NopsyModel
+    name: minimax-m2-7
+    uid: uid-minimax-m2-7
+spec:
+  host: minimax-m2-7-epp.nopsy-serving.svc.cluster.local
+  trafficPolicy:
+    tls:
+      insecureSkipVerify: true
+      mode: SIMPLE
+---
+name: minimax-m2.7
+task: chat
+modalities:
+- text
+model_impl: vllm
+max_model_len: 204800
+sub_block_size: 512
+mm_limits: null
+pool_endpoint: http://minimax-m2-7-gateway-istio.nopsy-serving.svc.cluster.local:80

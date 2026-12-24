@@ -44,15 +44,14 @@ fn doc<T: Serialize>(v: &T) -> String {
 }
 
 fn golden_text(r: &Rendered) -> String {
-    [
-        doc(&r.claim),
-        doc(&r.pvc),
-        doc(&r.warmup),
-        doc(&r.deployment),
-        doc(&r.service),
-        doc(&r.catalog),
-    ]
-    .join("---\n")
+    let mut docs = vec![doc(&r.pvc)];
+    for u in &r.units {
+        docs.extend([doc(&u.claim), doc(&u.warmup), doc(&u.deployment)]);
+    }
+    docs.extend(r.services.iter().map(doc));
+    docs.extend(r.extras.iter().map(doc));
+    docs.push(doc(&r.catalog));
+    docs.join("---\n")
 }
 
 #[test]
@@ -88,11 +87,19 @@ fn by_name(n: &str) -> Rendered {
 }
 
 fn pod_of_job(r: &Rendered) -> &k8s_openapi::api::core::v1::PodSpec {
-    r.warmup.spec.as_ref().unwrap().template.spec.as_ref().unwrap()
+    r.units[0].warmup.spec.as_ref().unwrap().template.spec.as_ref().unwrap()
 }
 
 fn pod_of_deploy(r: &Rendered) -> &k8s_openapi::api::core::v1::PodSpec {
-    r.deployment.spec.as_ref().unwrap().template.spec.as_ref().unwrap()
+    r.units[0]
+        .deployment
+        .spec
+        .as_ref()
+        .unwrap()
+        .template
+        .spec
+        .as_ref()
+        .unwrap()
 }
 
 #[test]
@@ -118,15 +125,22 @@ fn ownership_naming_and_labels() {
     let owner = |m: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta| {
         m.owner_references.as_ref().map(|o| o[0].uid.clone())
     };
-    assert_eq!(owner(&r.claim.metadata).as_deref(), Some("uid-exaone-3-5-32b"));
-    assert_eq!(owner(&r.deployment.metadata).as_deref(), Some("uid-exaone-3-5-32b"));
-    assert_eq!(owner(&r.service.metadata).as_deref(), Some("uid-exaone-3-5-32b"));
-    assert_eq!(owner(&r.warmup.metadata).as_deref(), Some("uid-exaone-3-5-32b"));
+    assert_eq!(owner(&r.units[0].claim.metadata).as_deref(), Some("uid-exaone-3-5-32b"));
+    assert_eq!(
+        owner(&r.units[0].deployment.metadata).as_deref(),
+        Some("uid-exaone-3-5-32b")
+    );
+    assert_eq!(owner(&r.services[0].metadata).as_deref(), Some("uid-exaone-3-5-32b"));
+    assert_eq!(
+        owner(&r.units[0].warmup.metadata).as_deref(),
+        Some("uid-exaone-3-5-32b")
+    );
     assert!(r.pvc.metadata.owner_references.is_none(), "PVC는 CR 삭제 시에도 보존");
-    assert_eq!(r.claim.metadata.name.as_deref(), Some("exaone-3-5-32b-npu"));
+    assert_eq!(r.units[0].claim.metadata.name.as_deref(), Some("exaone-3-5-32b-npu"));
     assert_eq!(r.pvc.metadata.name.as_deref(), Some("exaone-3-5-32b-compile-cache"));
     assert!(
-        r.warmup
+        r.units[0]
+            .warmup
             .metadata
             .name
             .as_deref()
@@ -134,7 +148,7 @@ fn ownership_naming_and_labels() {
             .starts_with("exaone-3-5-32b-warmup-")
     );
 
-    let d_labels = r
+    let d_labels = r.units[0]
         .deployment
         .spec
         .as_ref()
@@ -148,7 +162,7 @@ fn ownership_naming_and_labels() {
         .unwrap();
     assert_eq!(d_labels["nopsy.ai/model"], "exaone-3.5-32b");
     assert_eq!(d_labels["nopsy.ai/role"], "agg");
-    let w_labels = r
+    let w_labels = r.units[0]
         .warmup
         .spec
         .as_ref()
@@ -166,17 +180,34 @@ fn ownership_naming_and_labels() {
     );
     assert_eq!(w_labels["nopsy.ai/role"], "warmup");
     // Service selector는 서빙 Pod만 고른다.
-    let sel = r.service.spec.as_ref().unwrap().selector.clone().unwrap();
+    let sel = r.services[0].spec.as_ref().unwrap().selector.clone().unwrap();
     assert!(sel.iter().all(|(k, v)| d_labels.get(k) == Some(v)));
     assert!(!sel.iter().all(|(k, v)| w_labels.get(k) == Some(v)));
     // 같은 이름의 Job이 spec 변경 시 새로 생기도록 해시가 이름에 들어간다.
-    assert!(r.warmup.metadata.name.as_deref().unwrap().ends_with(&r.spec_hash[..8]));
+    assert!(
+        r.units[0]
+            .warmup
+            .metadata
+            .name
+            .as_deref()
+            .unwrap()
+            .ends_with(&r.spec_hash[..8])
+    );
 }
 
 #[test]
 fn dra_claim_and_rollout_strategy() {
     let r = by_name("exaone-3-5-32b");
-    let req = &r.claim.spec.spec.devices.as_ref().unwrap().requests.as_ref().unwrap()[0];
+    let req = &r.units[0]
+        .claim
+        .spec
+        .spec
+        .devices
+        .as_ref()
+        .unwrap()
+        .requests
+        .as_ref()
+        .unwrap()[0];
     let ex = req.exactly.as_ref().unwrap();
     assert_eq!(ex.device_class_name, "npu.rebellions.ai");
     assert_eq!(ex.count, Some(8));
@@ -184,7 +215,7 @@ fn dra_claim_and_rollout_strategy() {
         ex.selectors.as_ref().unwrap()[0].cel.as_ref().unwrap().expression,
         r#"device.attributes["npu.rebellions.ai"].productName == "RBLN-CA25""#
     );
-    let c = &r
+    let c = &r.units[0]
         .claim
         .spec
         .spec
@@ -197,9 +228,19 @@ fn dra_claim_and_rollout_strategy() {
     assert_eq!(c.match_attribute.as_deref(), Some("resource.kubernetes.io/pcieRoot"));
     // samePcieRoot 생략(false)이면 제약 없음.
     let embed = by_name("bge-m3");
-    assert!(embed.claim.spec.spec.devices.as_ref().unwrap().constraints.is_none());
+    assert!(
+        embed.units[0]
+            .claim
+            .spec
+            .spec
+            .devices
+            .as_ref()
+            .unwrap()
+            .constraints
+            .is_none()
+    );
     // NPU는 한정 자원이므로 롤아웃 시 추가 Pod(surge)를 만들지 않는다.
-    let st = r
+    let st = r.units[0]
         .deployment
         .spec
         .as_ref()
@@ -279,10 +320,13 @@ fn spec_change_changes_hash_and_warmup_name_but_replicas_do_not() {
     nm.spec.replicas = 9;
     let scaled = render(&nm).unwrap();
     assert_eq!(scaled.spec_hash, base.spec_hash);
-    assert_eq!(scaled.warmup.metadata.name, base.warmup.metadata.name);
+    assert_eq!(scaled.units[0].warmup.metadata.name, base.units[0].warmup.metadata.name);
     nm.spec.engine.max_num_seqs = Some(8);
     let changed = render(&nm).unwrap();
-    assert_ne!(changed.warmup.metadata.name, base.warmup.metadata.name);
+    assert_ne!(
+        changed.units[0].warmup.metadata.name,
+        base.units[0].warmup.metadata.name
+    );
 }
 
 #[test]
@@ -302,4 +346,110 @@ fn samples_kustomization_lists_every_sample() {
     listed.sort();
     files.sort();
     assert_eq!(listed, files);
+}
+
+fn pd() -> Rendered {
+    by_name("minimax-m2-7-pd")
+}
+
+fn pod(u: &nopsy_operator::render::Unit) -> &k8s_openapi::api::core::v1::PodSpec {
+    u.deployment.spec.as_ref().unwrap().template.spec.as_ref().unwrap()
+}
+
+#[test]
+fn pd_renders_prefill_and_decode_units_with_roles_ports_and_sidecar() {
+    use nopsy_operator::args::Role;
+    let r = pd();
+    assert_eq!(r.units.len(), 2);
+    let (p, d) = (r.unit(Role::Prefill).unwrap(), r.unit(Role::Decode).unwrap());
+    assert_eq!((p.replicas, d.replicas), (4, 4));
+    assert_eq!(p.deployment.metadata.name.as_deref(), Some("minimax-m2-7-prefill"));
+    assert_eq!(d.deployment.metadata.name.as_deref(), Some("minimax-m2-7-decode"));
+    // decode: vLLM은 8200, 8000은 routing sidecar. prefill은 vLLM이 8000.
+    let dc: Vec<&str> = pod(d).containers.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(dc.len(), 2, "{dc:?}");
+    assert!(pod(d).containers.iter().any(|c| c.name == "routing-sidecar"));
+    assert_eq!(pod(p).containers.len(), 1);
+    let args = pod(d).containers[0].args.as_ref().unwrap().join(" ");
+    assert!(args.contains("--port 8200"), "{args}");
+    assert!(
+        pod(p).containers[0]
+            .args
+            .as_ref()
+            .unwrap()
+            .join(" ")
+            .contains("--port 8000")
+    );
+    // 서빙 Service는 만들지 않는다(진입점은 Gateway → InferencePool).
+    assert!(r.services.is_empty());
+    for u in &r.units {
+        let l = u.deployment.metadata.labels.as_ref().unwrap();
+        assert!(l.contains_key("llm-d.ai/role"));
+        assert!(
+            u.claim
+                .spec
+                .spec
+                .devices
+                .as_ref()
+                .unwrap()
+                .requests
+                .iter()
+                .flatten()
+                .any(|q| q.name == "nic")
+        );
+    }
+}
+
+#[test]
+fn pd_router_resources_and_pool_endpoint() {
+    let r = pd();
+    let kinds: Vec<(&str, &str)> = r
+        .extras
+        .iter()
+        .map(|v| (v["kind"].as_str().unwrap(), v["metadata"]["name"].as_str().unwrap()))
+        .collect();
+    for want in [
+        ("InferencePool", "minimax-m2-7"),
+        ("Gateway", "minimax-m2-7-gateway"),
+        ("HTTPRoute", "minimax-m2-7"),
+        ("Deployment", "minimax-m2-7-epp"),
+        ("DestinationRule", "minimax-m2-7-epp"),
+    ] {
+        assert!(kinds.contains(&want), "{want:?} in {kinds:?}");
+    }
+    assert_eq!(
+        r.catalog.pool_endpoint.as_deref(),
+        Some("http://minimax-m2-7-gateway-istio.nopsy-serving.svc.cluster.local:80")
+    );
+    // 게이트웨이 클래스가 istio가 아니면 DestinationRule은 만들지 않고, endpointUrl이 풀 엔드포인트가 된다.
+    let p = sample_dir().join("minimax-m2-7-pd.yaml");
+    let y = std::fs::read_to_string(p).unwrap().replace(
+        "    router:\n",
+        "    router:\n      gatewayClassName: agentgateway\n      endpointUrl: http://pool.example:80\n",
+    );
+    let mut nm: NopsyModel = serde_yaml::from_str(&y).unwrap();
+    nm.metadata.uid = Some("u".into());
+    let r = render(&nm).unwrap();
+    assert!(!r.extras.iter().any(|v| v["kind"] == "DestinationRule"));
+    assert_eq!(r.catalog.pool_endpoint.as_deref(), Some("http://pool.example:80"));
+}
+
+#[test]
+fn pd_replica_change_keeps_spec_hash_but_spec_change_does_not() {
+    let y = std::fs::read_to_string(sample_dir().join("minimax-m2-7-pd.yaml")).unwrap();
+    let h = |y: &str| {
+        let mut nm: NopsyModel = serde_yaml::from_str(y).unwrap();
+        nm.metadata.uid = Some("u".into());
+        render(&nm).unwrap().spec_hash
+    };
+    let base = h(&y);
+    assert_eq!(
+        base,
+        h(&y.replace("prefill: { replicas: 4", "prefill: { replicas: 6")),
+        "replicas는 해시 제외"
+    );
+    assert_ne!(
+        base,
+        h(&y.replace("num_speculative_tokens\":3", "num_speculative_tokens\":2"))
+    );
 }

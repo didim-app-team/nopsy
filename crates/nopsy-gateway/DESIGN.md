@@ -35,7 +35,8 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 5. **쿼터**: 라우팅 검증을 통과한 요청만 `acquire`한다(잘못된 요청이 쿼터를 소모하지 않음). Lua는 일 예산 → inflight(만료 리스 수거 후 `ZCARD`) → RPM → TPM 순으로 **검사만 먼저** 하고 모두 통과했을 때만 증가시킨다(부분 증가 없음). 거절은 `429` + `code`(`rpm_limit`·`tpm_limit`·`inflight_limit`·`daily_budget_exceeded`), Valkey 장애는 fail-closed `503`. 정산은 `usage`가 있으면 `(prompt+completion) − 선차감`만큼 TPM을 보정하고 `nopsy:usage:*`를 `HINCRBY`, 캐시 적중이면 선차감을 환불하고 `requests`·`cache_hits`만 올린다. 비정상 종료(`usage = None`)는 리스만 반납한다. 업스트림 응답에 `usage`가 없으면(STT 등) 선차감 추정치를 `prompt_tokens`로 정산한다.
 6. **메트릭**: `metrics_listener`(별도 포트, `metrics_listen` 설정)의 `/metrics`만 노출하고 공개 라우터에는 `/metrics` 경로가 없다. 인증 전 거절은 `tenant_id="unknown"`, 모델 해석 전 거절은 `model="unknown"`으로 기록해 클라이언트 입력이 라벨 카디널리티를 키우지 않게 한다.
 7. **폴백**(`handlers::dispatch`): 응답 헤더 전 연결 실패·타임아웃·`429`·`5xx`이면 다음 후보 모델로 넘어가고(`nopsy_model_fallbacks_total`), 후보 모델의 엔드포인트가 모두 `CIRCUIT_OPEN`이면 호출 전에 건너뛴다. `429` 외 `4xx`는 그대로 반환하며 마지막 후보의 오류는 가공 없이 반환한다. 폴백 응답은 `x-nopsy-cache-status: BYPASS`(캐시 비저장)이고 `x-nopsy-resolved-model`·정산·메트릭은 최종 모델 기준이다. 쿼터 선차감은 최초 한 번만 한다. 라우팅 결과(`RoutingInfo`: `route_rule`, `fallback_attempts`, `endpoint_id`, `routing_mode`, `prefix_hash`)는 `Routed`가 보유하며 M3.2 `AuditRecord.routing`이 사용한다. `x-nopsy-route-hint` 요청 헤더가 `route_hint` 규칙 조건에 쓰인다.
-8. SSE는 `usage` 정산을 위해 `tap`으로 감싸 중계하며, 출력 가드가 있으면 그 앞단에서 텍스트 델타만 필터링한다.
+8. **P/D 풀**(M6.2): 카탈로그의 `pool_endpoint`가 있는 모델은 `HealthAwareEndpointRouter::pick_pool`이 풀 URL 하나를 논리 엔드포인트(`pool:<model>`, 모드 `pool`)로 돌려준다. Pod 선택은 llm-d EPP 몫이다. `serving_role`이 `prefill`인 Pod 전체 또는 `decode`인 Pod 전체가 `CIRCUIT_OPEN`(스냅샷 부재 포함)이면 풀이 `CIRCUIT_OPEN`이라 호출 없이 다음 티어로 폴백하고, 일부 Pod만 차단되면 풀을 유지한다.
+9. SSE는 `usage` 정산을 위해 `tap`으로 감싸 중계하며, 출력 가드가 있으면 그 앞단에서 텍스트 델타만 필터링한다.
 
 ## 가드레일 (M3.1)
 

@@ -7,3 +7,4 @@ resources:
   - bge-m3.yaml
   - bge-reranker-v2-m3.yaml
   - whisper-large-v3.yaml
+  - minimax-m2-7-pd.yaml
