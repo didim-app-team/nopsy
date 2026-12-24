@@ -1,0 +1,10 @@
+# 통합 테스트용 외부 의존성. 사용법: README.md 참조.
+services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    ports: ["6390:6379"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
