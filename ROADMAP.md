@@ -14,49 +14,51 @@
 | 단계 | 목표 | 핵심 산출물 | 상태 |
 |------|------|-------------|------|
 | **M0** | 기술 조사, 설계 리뷰 반영 및 아키텍처·일정 확정 | `ARCHITECTURE.md`, `ROADMAP.md` | 완료 |
-| **M1** | 워크스페이스·CI 기반 구축 + 프로토콜 어댑터 + Virtual Key/Lua 쿼터 | `nopsy-common`, `nopsy-gateway`, `README.md`, CI | 예정 |
-| **M2** | RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 규칙 기반 모델 라우팅·폴백 | `nopsy-proto`, `nopsy-telemetry`, Valkey 헬스 연동 | 예정 |
-| **M3** | 2단계 스트리밍 가드레일 (UTF-8 DFA Hold-back + PII Vault + INT8 ONNX) | `nopsy-gateway` 가드레일 모듈 | 예정 |
-| **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 예정 |
-| **M5** | Kubernetes 배포 매니페스트 + 컴파일 캐시 Warm-up + E2E 검증 | `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 예정 |
+| **M1** | 워크스페이스·CI 기반 구축 + 다중 태스크 어댑터(Chat/Embed/Rerank/STT·Ollama) + Virtual Key/쿼터/메트릭 | `nopsy-common`, `nopsy-gateway`, `README.md`, CI | 예정 |
+| **M2** | RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 태스크·모달리티 인식 모델 라우팅 | `nopsy-proto`, `nopsy-telemetry`, Valkey 헬스 연동 | 예정 |
+| **M3** | 2단계 스트리밍 가드레일 + 멀티모달 입력·SSRF 보안 가드 | `nopsy-gateway` 가드레일·미디어 검증 모듈 | 예정 |
+| **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 예정 |
+| **M5** | Kubernetes 배포 매니페스트(LLM·VLM·Pooling·Whisper) + 컴파일 캐시 Warm-up + E2E 검증 | `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 예정 |
 
 ---
 
 ## 2. 단계별 상세 계획 (Step → Verify)
 
-### M1. 워크스페이스·CI 구축 + OpenAI/Ollama 어댑터 + Virtual Key 쿼터
-- **Step 1.1**: Cargo 워크스페이스(`crates/nopsy-common`, `crates/nopsy-gateway`), 루트 `README.md`, `DESIGN.md`, `docker-compose.test.yml`, 기본 CI(`.github/workflows/ci.yml`: `fmt`, `clippy`, `test`)를 구축하고 핵심 플러그인 trait(`GuardrailEngine`, `CacheStore`, `ModelRouter`, `EndpointRouter`, `KeyStore`, `QuotaLimiter`, `TokenEstimator`) 경계 및 `/v1/chat/completions`·`/v1/embeddings`·`/v1/models` 프록시 골격을 작성한다(스트리밍 시 `stream_options.include_usage = true` 자동 주입 포함).
-  - **Verify**: CI 파이프라인 그린 확인 및 Mock `vllm-rbln` 서버 대상 OpenAI 채팅(단건·SSE)/임베딩/모델 목록 통합 테스트 통과.
-- **Step 1.2**: Ollama 호환 엔드포인트(`/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`) ↔ 내부 정규화 스키마 양방향 변환기 및 선택적 `internal_ollama_listener`(무인증 내부 바인드 포트 → 기본 키 매핑)를 구현한다.
-  - **Verify**: Ollama 요청 픽스처의 OpenAI 업스트림 변환·NDJSON 스트림 응답 테스트 및 공개 리스너 무인증 차단(`401`) / 내부 리스너 기본 키 매핑 테스트 통과.
-- **Step 1.3**: 선언형 `keys.yaml` 무중단 핫 리로드(`notify` + `ArcSwap`) `KeyStore`와 `Valkey` 원자적 Lua 스크립트 기반 RPM·TPM(`TokenEstimator` 선차감 및 스트림 종료 실사용량 정산)·`ZSET` 리스형 `inflight` 세마포어, 정산 Lua 스크립트 내 일 단위 사용량 `Hash` 집계(`nopsy:usage:*`) 및 `daily_token_budget` 승인 거절을 구현한다(ARCHITECTURE.md §3.2).
-  - **Verify**: 키 파일 변경 시 무중단 반영 확인, RPM/TPM/동시 스트림/일 예산 한도 초과 시 `429` 반환, 비정상 스트림 중단 및 리스 TTL 만료 시 `inflight` 누수 0건, 모델·일자별 집계 정확성과 캐시 적중 시 토큰 미집계, UTC 일자 경계 분리 통합 테스트 통과.
-- **Step 1.4**: `metrics_listener`와 `/metrics`에 `gateway` Prometheus 메트릭(ARCHITECTURE.md §3.8)을 구현한다.
-  - **Verify**: 요청·토큰·쿼터 거절·가드레일·폴백 시나리오 실행 후 `/metrics` 스크랩 값 일치 단언, 공개 리스너의 `/metrics` `404` 및 `key_id` 라벨 부재 단언 테스트 통과.
+### M1. 워크스페이스·CI 구축 + 다중 태스크·Ollama 어댑터 + Virtual Key 쿼터·메트릭
+- **Step 1.1**: Cargo 워크스페이스(`crates/nopsy-common`, `crates/nopsy-gateway`), 루트 `README.md`, `DESIGN.md`, `docker-compose.test.yml`, 기본 CI(`.github/workflows/ci.yml`: `fmt`, `clippy`, `test`)를 구축하고 다중 태스크 정규화 스키마(`CanonicalRequest`: `chat`·`embedding`·`rerank`·`audio_transcription`, `ModelSpec`), 핵심 플러그인 trait(`GuardrailEngine`, `CacheStore`, `ModelRouter`, `EndpointRouter`, `KeyStore`, `QuotaLimiter`, `TokenEstimator`) 경계 및 `/v1/chat/completions`·`/v1/embeddings`·`/v1/rerank`·`/v1/audio/transcriptions`·`/v1/models` 프록시 골격을 작성한다(스트리밍 시 `stream_options.include_usage = true` 자동 주입 및 태스크-경로 불일치 `400` 검사 포함, ARCHITECTURE.md §3.1·§3.9).
+  - **Verify**: CI 파이프라인 그린 확인 및 Mock `vllm-rbln` 서버 대상 Chat(단건·SSE)/Embeddings/Rerank/Audio Transcriptions/Models 통합 테스트, 잘못된 태스크 엔드포인트 호출 시 `400` 거절 테스트 통과.
+- **Step 1.2**: Ollama 호환 엔드포인트(`/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`) ↔ 내부 정규화 스키마 양방향 변환기(`images` base64 배열 ↔ `data:` URI `image_url` 변환 및 `/api/tags`의 `chat`·`embedding` 필터링 포함) 및 선택적 `internal_ollama_listener`(무인증 내부 바인드 포트 → 기본 키 매핑)를 구현한다.
+  - **Verify**: Ollama 텍스트·이미지 요청 픽스처의 OpenAI 업스트림 변환·NDJSON 스트림 응답 테스트, `/api/tags`에서 `rerank`·`audio_transcription` 미노출 확인, 공개 리스너 무인증 차단(`401`) / 내부 리스너 기본 키 매핑 테스트 통과.
+- **Step 1.3**: 선언형 `keys.yaml` 무중단 핫 리로드(`notify` + `ArcSwap`) `KeyStore`와 태스크·모달리티별 `TokenEstimator`(텍스트, 이미지 픽셀 보수적 근사, 오디오 길이 환산), `Valkey` 원자적 Lua 스크립트 기반 RPM·TPM(선차감 및 응답/스트림 종료 실사용량 정산, `embedding`·`rerank` 입력 전용 정산)·`ZSET` 리스형 `inflight` 세마포어, 정산 Lua 스크립트 내 일 단위 사용량 `Hash` 집계(`nopsy:usage:*`) 및 `daily_token_budget` 승인 거절을 구현한다(ARCHITECTURE.md §3.2·§3.9).
+  - **Verify**: 키 파일 변경 시 무중단 반영 확인, RPM/TPM/동시 스트림/일 예산 한도 초과 시 `429` 반환, 비정상 스트림 중단 및 리스 TTL 만료 시 `inflight` 누수 0건, 태스크·모델·일자별 집계 정확성과 캐시 적중 시 토큰 미집계, UTC 일자 경계 분리 통합 테스트 통과.
+- **Step 1.4**: `metrics_listener`와 `/metrics`에 `task` 라벨을 포함한 `gateway` Prometheus 메트릭(ARCHITECTURE.md §3.8)을 구현한다.
+  - **Verify**: 태스크별 요청·토큰·쿼터 거절·가드레일·폴백 시나리오 실행 후 `/metrics` 스크랩 값 일치 단언, 공개 리스너의 `/metrics` `404` 및 `key_id` 라벨 부재 단언 테스트 통과.
 
 ### M2. RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 모델 라우팅
 - **Step 2.1**: `crates/nopsy-proto`(`rbln_services.proto` 벤더링 및 SDK 버전 명시)와 `crates/nopsy-telemetry`를 생성하고, `RSMD` gRPC 클라이언트 + Kubelet `PodResourcesLister` 디바이스 매퍼(정적 매핑 폴백 포함) + `vllm` `/metrics` 수집기 + Prometheus/OTLP 익스포터를 구현한다.
   - **Verify**: Mock `RBLNServices` 및 Mock `PodResourcesLister` 소켓 환경에서 다중 NPU 노드의 카드별 장애가 해당 카드를 할당받은 Pod(`endpoint_id`)에만 매핑되는지 검증.
-- **Step 2.2**: `Valkey` 스냅샷 발행(`5s` 주기, `TTL 30s`) 및 `nopsy:events:circuit` Pub/Sub 브로드캐스트를 연결하고, `gateway`에 Staleness 감지(`15s` `DEGRADED`, `30s` `CIRCUIT_OPEN`), 상태 복구 머신, Prefix-Affinity(`>= 64B`) / Least-Loaded(`< 64B` 핫스팟 방지) 하이브리드 라우터를 구현한다.
-  - **Verify**: 빈 시스템 프롬프트 요청의 균등 분산 확인, 특정 Pod 소속 NPU의 `P10`·`P12`·`TDR_EVENT` 및 하트비트 단절 주입 시 해당 Pod만 감쇠·차단되고 동일 노드의 정상 Pod는 서빙을 유지하는 시나리오 테스트 통과.
-- **Step 2.3**: `models.yaml` 핫 리로드와 `ModelRouter`(가상 모델, 규칙 매칭, `max_model_len` 필터, `tier`/`weight` 선택, 첫 바이트 전 폴백)를 구현하고 `x-nopsy-resolved-model` 헤더·`AuditRecord.routing` 필드를 채운다(ARCHITECTURE.md §3.7).
-  - **Verify**: 규칙 우선순위·조건 조합 테이블 테스트, 90:10 가중치 분포 통계 테스트, 1순위 모델 전체 `CIRCUIT_OPEN`·`5xx` 주입 시 `tier: 1` 폴백 및 `4xx` 비폴백 확인, 스트리밍 시작 후 업스트림 실패 시 전환하지 않음 확인, 폴백 응답 미캐시 단언 테스트 통과.
+- **Step 2.2**: `Valkey` 스냅샷 발행(`5s` 주기, `TTL 30s`) 및 `nopsy:events:circuit` Pub/Sub 브로드캐스트를 연결하고, `gateway`에 Staleness 감지(`15s` `DEGRADED`, `30s` `CIRCUIT_OPEN`), 상태 복구 머신, `chat` 전용 Prefix-Affinity(`>= 64B`, 이미지 바이트 제외) 및 `embedding`·`rerank`·`audio_transcription`·짧은 프롬프트용 Least-Loaded 하이브리드 라우터를 구현한다(ARCHITECTURE.md §3.5).
+  - **Verify**: 빈 시스템 프롬프트 및 Pooling/STT 요청의 Least-Loaded 균등 분산 확인, 특정 Pod 소속 NPU의 `P10`·`P12`·`TDR_EVENT` 및 하트비트 단절 주입 시 해당 Pod만 감쇠·차단되고 동일 노드의 정상 Pod는 서빙을 유지하는 시나리오 테스트 통과.
+- **Step 2.3**: `models.yaml`(`models` 카탈로그 + `virtual_models`) 핫 리로드와 `ModelRouter`(태스크·모달리티 일치 검사, `has_images` 등 규칙 매칭, 이미지 토큰 포함 `max_model_len` 필터, `tier`/`weight` 선택, 첫 바이트 전 폴백)를 구현하고 `x-nopsy-resolved-model` 헤더·`AuditRecord.routing` 필드를 채운다(ARCHITECTURE.md §3.7).
+  - **Verify**: 이종 `task` 타깃 혼입 설정 거부 테스트, 미지원 모달리티 `400` 거절 및 `has_images` VLM 자동 라우팅 테스트, 90:10 가중치 분포 통계 테스트, 1순위 모델 `CIRCUIT_OPEN`·`5xx` 주입 시 `tier: 1` 폴백 및 `4xx` 비폴백 확인, 폴백 응답 미캐시 단언 테스트 통과.
 
-### M3. 2단계 스트리밍 가드레일 (UTF-8 DFA Hold-back + PII Vault + INT8 ONNX)
-- **Step 3.1**: `aho-corasick` + `regex-automata` DFA 기반 시크릿 차단(One-way), 비가시 문자 제거, 한국어·글로벌 PII 체크섬 검증 및 요청별 임시 키 `HMAC-SHA256` Vault 가명화기, 그리고 UTF-8 문자 경계(`floor_char_boundary`) 보존 SSE/NDJSON Hold-back 복원기 및 스트리밍 중 `BLOCKED` 에러 프레임 종료 처리를 구현한다.
-  - **Verify**: 3바이트 한글 및 PII 토큰이 임의 청크 경계로 분할되는 퍼징(property-based) 테스트에서 UTF-8 깨짐 0건·부분 유출 0건·원문 복원 100% 확인, 스트림 종료 시 Vault `zeroize` 확인.
-- **Step 3.2**: Cargo `ml-onnx` feature로 분리된 유한 스레드풀 기반 INT8 양자화 프롬프트 인젝션 ONNX 분류기(`ort` + `tokenizers`, `50ms` 타임아웃 예산, `fail_closed`) 및 `input_action`/`output_action` 분리형 `AuditRecord` 로거를 구현한다.
-  - **Verify**: 인젝션 픽스처 차단, 스레드풀 포화·타임아웃 시 `fail_closed` 동작, 응답 헤더(`x-nopsy-guardrail-action`)의 스트리밍/비스트리밍 시점 규칙 및 감사 로그 내 원문·시크릿 미포함 단언 테스트 통과.
+### M3. 2단계 스트리밍 가드레일 + 멀티모달·SSRF 보안 가드
+- **Step 3.1**: `aho-corasick` + `regex-automata` DFA 기반 시크릿 차단(One-way), 비가시 문자 제거, 한국어·글로벌 PII 체크섬 검증 및 요청별 임시 키 `HMAC-SHA256` Vault 가명화기, 그리고 UTF-8 문자 경계(`floor_char_boundary`) 보존 SSE/NDJSON Hold-back 복원기 및 스트리밍 중 `BLOCKED` 에러 프레임 종료 처리를 구현한다(멀티모달 메시지 내 텍스트 파트, `embedding` 입력, `rerank` `query`·`documents`, `audio_transcription` 프롬프트·전사 결과 텍스트 스캔 포함).
+  - **Verify**: 3바이트 한글 및 PII 토큰이 임의 청크 경계로 분할되는 퍼징(property-based) 테스트에서 UTF-8 깨짐 0건·부분 유출 0건·원문 복원 100% 확인, 태스크별 텍스트 필드 스캔 및 스트림 종료 시 Vault `zeroize` 확인.
+- **Step 3.2**: Cargo `ml-onnx` feature로 분리된 유한 스레드풀 기반 INT8 양자화 프롬프트 인젝션 ONNX 분류기(`ort` + `tokenizers`, `50ms` 타임아웃 예산, `fail_closed`) 및 `task`·`input_action`/`output_action` 분리형 `AuditRecord` 로거를 구현한다.
+  - **Verify**: 인젝션 픽스처 차단, 스레드풀 포화·타임아웃 시 `fail_closed` 동작, 응답 헤더(`x-nopsy-guardrail-action`)의 스트리밍/비스트리밍 시점 규칙 및 감사 로그 내 원문·시크릿·이미지 데이터 미포함 단언 테스트 통과.
+- **Step 3.3**: 멀티모달 미디어 검증기를 구현한다 — `data:image/{png,jpeg,webp};base64` 디코딩 및 PNG/JPEG/WebP 헤더 해상도 파싱(`mm_limits`: `max_images`, `max_image_bytes`, `max_pixels`), `allowed_image_hosts` HTTPS allowlist 외 원격 URL 차단 및 루프백·사설·링크로컬·클라우드 메타데이터(`169.254.169.254`) IP DNS 리바인딩 차단 후 인라인 `data:` 변환, `/v1/audio/transcriptions` `multipart` 크기(`max_audio_upload_bytes`)·포맷 검증을 수행한다(ARCHITECTURE.md §1.9·§3.9).
+  - **Verify**: 비허용 도메인·사설 IP·메타데이터 IP 리다이렉트/DNS 리바인딩 SSRF 차단 테스트, `max_pixels`·`max_images`·오디오 상한 초과 `400` 거절 테스트, 허용 호스트 이미지의 안전한 `data:` 인라인 변환 테스트 통과.
 
 ### M4. 3계층 캐시 (`moka` L1 + `Valkey` L2 + 싱글턴 `VectorStore` L3)
-- **Step 4.1**: `namespace_hash` 및 전체 샘플링 파라미터(`response_format`, `tool_choice`, `stop`, `max_tokens` 등) 정규화 키 생성기, `REDACTED` 요청 강제 `BYPASS` 가드, `max_cacheable_response_bytes`·`finish_reason == "stop"` 적재 필터, L1(`moka`)·L2(`Valkey`) Exact 캐시 및 SSE 리플레이 스트리머를 구현한다.
-  - **Verify**: PII 가명화(`REDACTED`) 요청 시 캐시 미조회·미저장(`BYPASS`) 단언 테스트, 교차 테넌트 격리 테스트, 비정상 종료 스트림 미적재 테스트 통과.
-- **Step 4.2**: `VectorStore` 후보 벤치마크(§3 항목 2)로 구현체를 확정한 뒤, 싱글턴 요청 전용 로컬 INT8 ONNX 임베딩(`ort`) + L3 시맨틱 캐시(`expires_at_unix_ms > now` 필터 및 Valkey 만료 시 비동기 stale 엔트리 정리 포함)를 연결한다.
-  - **Verify**: 싱글턴 동치 질의 `HIT_L3`, 멀티턴 대화 자동 L3 `BYPASS`(L1/L2만 허용), 만료된 Valkey 본문 참조 시 안전한 Miss 폴백 및 stale 엔트리 정리 통합 테스트 통과.
+- **Step 4.1**: `task` 포함 `namespace_hash`, `chat` 샘플링 파라미터 및 텍스트 전용 `embedding`(`normalized_inputs`, `encoding_format`, `dimensions`) 정규화 키 생성기, `REDACTED`·`rerank`·`audio_transcription`·멀티모달(`image`/`audio`) 요청 강제 `BYPASS` 가드, `max_cacheable_response_bytes`·정상 완결 적재 필터, L1(`moka`)·L2(`Valkey`) Exact 캐시 및 SSE 리플레이 스트리머를 구현한다(ARCHITECTURE.md §3.3·§3.9).
+  - **Verify**: 텍스트 `chat`·`embedding` Exact 적중 테스트, PII(`REDACTED`)·`rerank`·`audio_transcription`·이미지 포함 요청(VLM 및 `Qwen3-VL-Embedding`)의 캐시 미조회·미저장(`BYPASS`) 단언 테스트, 교차 테넌트·태스크 격리 테스트 통과.
+- **Step 4.2**: `VectorStore` 후보 벤치마크(§3 항목 2)로 구현체를 확정한 뒤, 텍스트 전용 싱글턴 `chat` 요청에 한해 로컬 INT8 ONNX 임베딩(`ort`) + L3 시맨틱 캐시(`expires_at_unix_ms > now` 필터 및 Valkey 만료 시 비동기 stale 엔트리 정리 포함)를 연결한다.
+  - **Verify**: 텍스트 싱글턴 동치 질의 `HIT_L3`, 멀티턴 대화·`embedding` 태스크 자동 L3 `BYPASS`(L1/L2만 허용), 만료된 Valkey 본문 참조 시 안전한 Miss 폴백 및 stale 엔트리 정리 통합 테스트 통과.
 
 ### M5. Kubernetes 배포 매니페스트 + 컴파일 캐시 Warm-up
-- **Step 5.1**: `deploy/k8s/base/`에 `gateway`(Deployment)·`telemetry`(DaemonSet)·`Valkey`, `vllm-rbln` 서빙 예시(`ATOM`: `optimum` / `Rebel100`: `vllm`), 컴파일 캐시 RWX PVC와 Warm-up `Job`(→ 서빙 Deployment 확장 순서, ARCHITECTURE.md §3.6)을 Kustomize로 작성하고 `deploy/SETUP.md` 런북을 작성한다. 하부 클러스터는 `RCNS`가 설치한 NPU Operator 환경을 전제한다.
-  - **Verify**: `kustomize build` 렌더링 및 스키마 검증(`kubeconform`) 통과, 서빙 Deployment와 Warm-up `Job`의 이미지·서빙 옵션 일치 검사 통과.
+- **Step 5.1**: `deploy/k8s/base/`에 `gateway`(Deployment)·`telemetry`(DaemonSet)·`Valkey`, 태스크별 `vllm-rbln` 서빙 예시(`--model-impl` 명시, `auto` 미사용 — `Rebel100` `vllm` LLM, `ATOM`/`Rebel100` `transformers` LLM·VLM[`optimum_overrides.visual`]·Pooling[`--runner pooling` 임베딩·리랭커]·Whisper[`vllm-rbln[audio]`]), 컴파일 캐시 RWX PVC와 Warm-up `Job`(→ 서빙 Deployment 확장 순서, ARCHITECTURE.md §3.6)을 Kustomize로 작성하고 `deploy/SETUP.md` 런북을 작성한다. 하부 클러스터는 `RCNS`가 설치한 NPU Operator 환경을 전제한다.
+  - **Verify**: `kustomize build` 렌더링 및 스키마 검증(`kubeconform`) 통과, 모든 서빙 매니페스트의 `--model-impl` 명시(`auto` 부재) 및 Warm-up `Job`과의 이미지·서빙 옵션 일치 검사 통과.
 - **Step 5.2**: `.github/workflows/ci.yml`에 Kustomize 검증 잡과 컨테이너 E2E 스모크(Mock 서빙 → `gateway` → 응답) 잡을 추가한다.
   - **Verify**: 전체 워크스페이스 테스트, Kustomize 검증, E2E 스모크 통과.
 
@@ -73,8 +75,8 @@
    - 난이도·의도 분류기(ONNX 또는 경량 LLM, `RouteLLM`·`plano` preference routing 방식)를 `ModelRouter` 구현체로 추가할지 여부. 착수 전 평가 데이터셋, 품질 회귀 측정 방법, 가드레일과 합산한 지연 예산을 먼저 정한다.
 4. **OpenAI `/v1/responses` 상태형 API 지원 (Post-M5)**:
    - 대화 상태 저장소 설계가 수반되는 `/v1/responses` 엔드포인트 지원 여부.
-5. **Rebel100 고급 KV 가속 자동화 (Post-M5)**:
-   - `nixl-rbln`(RoCE RDMA 기반 Disaggregated Prefill/Decode)용 Prefill·Decode 분리 라우팅 및 `lmcache-rbln`(RDS NVMe 오프로딩) 오케스트레이션.
+5. **분리 서빙(Disaggregated P/D·Encoder), 고급 KV 가속 및 시각 안전 모델 연동 (Post-M5)**:
+   - `nixl-rbln` 기반 Disaggregated Prefill/Decode 라우팅(Rebel100 `vllm` 경로), `Qwen3-VL` Disaggregated Encoder(NIXL, 현재 Beta → 정식화 시 도입), `lmcache-rbln`(RDS NVMe 오프로딩) 오케스트레이션, 고위험 테넌트용 `Llama-Guard-4-12B` 멀티모달 안전 판정 연동.
 6. **하이브리드 클라우드 폴백 및 전성비 벤치마크 (Post-M5)**:
    - 온프레미스 NPU 포화 시 외부 LLM Spillover 정책, `RSMD` 전력 연동 `tok/s/W` 회귀 벤치마크 도구.
 7. **Admin UI·API 별도 계획 (Post-M5, 착수 전 별도 문서화)**:

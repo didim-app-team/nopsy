@@ -6,14 +6,15 @@
 
 ## 1. 계약사항 (Invariants)
 
-1. **단일 추론 런타임 원칙**: 모든 Rebellions NPU 추론 워크로드는 `vllm-rbln`으로만 서빙한다. `ATOM`(`RBLN-CA22`, `RBLN-CA25`) 노드는 `--model-impl optimum`(`transformers`) 정적 그래프 경로를 사용하고, `Rebel100`(`RBLN-CR13`) 노드는 `--model-impl vllm`(`torch.compile`)을 기본으로 하되 검증된 모델에 한해 `optimum` 경로를 허용한다. `SGLang`·`Ollama` 엔진은 별도로 구동하지 않으며 클라이언트 프로토콜 호환성은 `gateway` 계층에서만 제공한다.
+1. **단일 추론 런타임 및 명시적 `--model-impl` 원칙**: 모든 Rebellions NPU 추론 워크로드(`chat`, `embedding`, `rerank`, `audio_transcription`)는 `vllm-rbln`(`v0.12.1+`)으로만 서빙한다. `vllm-rbln` 레시피가 없는 `optimum-rbln`·PyTorch·Triton 전용 모델(CV, Diffusers, `ColPali`/`ColQwen2`, `BGE-M3` sparse/multi-vector 등)은 Nopsy 범위 밖이다. `vllm-rbln`의 `--model-impl auto`는 upstream과 달리 `transformers`를 우선 선택하므로 서빙 설정에서 `auto`를 금지하고 명시 지정한다 — `ATOM`(`RBLN-CA22`, `RBLN-CA25`)은 `--model-impl transformers`(`optimum`, 단일 프로세스 RSD 분할)만 사용하며, `Rebel100`(`RBLN-CR13`)은 지원 아키텍처에 `--model-impl vllm`(`torch.compile`)을 쓰되 Pooling(`--runner pooling` 임베딩·리랭커)·Whisper(`vllm-rbln[audio]`)·LoRA·`optimum` 전용 모델(`EXAONE-3.5/4.5`, `Qwen2.5/3-VL` 등)에는 `--model-impl transformers`를 사용한다. `SGLang`·`Ollama` 엔진은 별도로 구동하지 않으며 클라이언트 프로토콜 호환성은 `gateway` 계층에서만 제공한다.
 2. **Cold Compile 회피 계약**: 컴파일 캐시 키 계산과 재사용 판정은 `vllm-rbln`(`VLLM_CACHE_ROOT`)에 위임하고 Nopsy는 별도 해시·매니페스트를 두지 않는다. 대신 서빙 Deployment는 선행 Warm-up `Job`이 동일 이미지·동일 서빙 옵션으로 공유 캐시 볼륨(RWX PVC)을 채운 뒤에만 스케일아웃한다(§3.6).
 3. **단일 진입점 및 Zero-Trust 경계**: 외부·내부 클라이언트는 `vllm-rbln` Pod를 직접 호출할 수 없으며 반드시 `gateway`를 경유한다. 유효한 `VirtualKey` 인증, 테넌트별 토큰·동시성 쿼터 승인, 입력 가드레일 통과 없이는 업스트림 추론 요청을 전송하지 않는다.
 4. **스트리밍 안전성 및 PII 비노출 계약**: 입출력 가드레일은 SSE/NDJSON 청크 경계에 걸친 민감 문자열이 부분 유출되지 않도록 UTF-8 문자 경계를 보존하는 DFA Hold-back 버퍼링을 강제한다. Round-trip PII는 요청 단위 임시 키 기반 `HMAC-SHA256` Vault로 가명화하여 업스트림 모델에 원문이 전달되지 않게 하고 응답 스트림에서만 복원하며, **입출력 가드레일에서 PII 가명화 또는 마스킹(`REDACTED`)이 1건이라도 발생한 요청·응답은 모든 캐시 계층을 강제 우회(`BYPASS`)**한다. 감사 로그(`AuditRecord`)에는 프롬프트·응답 원문 및 API 시크릿을 절대 기록하지 않는다.
-5. **테넌트·컨텍스트 격리 및 보수적 캐싱**: L1(`moka`), L2(`Valkey`), L3(`VectorStore`, 구현체 미정)의 모든 캐시 조회·저장은 `(tenant_id, model_alias, system_prompt_hash, tools_schema_hash, guard_policy_version)` 네임스페이스로 엄격히 격리하며, L3 시맨틱 캐시는 싱글턴 질의에만 허용한다. 정상 종료(`finish_reason == "stop"`)되지 않았거나 크기 상한을 초과한 스트림은 캐시에 저장하지 않는다.
+5. **테넌트·컨텍스트 격리 및 보수적 캐싱**: L1(`moka`), L2(`Valkey`), L3(`VectorStore`, 구현체 미정)의 모든 캐시 조회·저장은 `(tenant_id, model_alias, system_prompt_hash, tools_schema_hash, guard_policy_version)` 네임스페이스로 엄격히 격리한다. L3 시맨틱 캐시는 텍스트 전용 싱글턴 `chat` 질의에만 허용하고, 텍스트 전용 `embedding`은 L1·L2 Exact 캐시만 허용하며, `rerank`·`audio_transcription` 및 이미지·오디오가 포함된 요청은 캐시하지 않는다(§3.3, §3.9). `chat` 스트림은 정상 종료(`finish_reason == "stop"`)되지 않았거나 크기 상한을 초과하면 캐시에 저장하지 않는다.
 6. **엔드포인트 단위 하드웨어 서킷브레이킹**: `telemetry`는 Kubelet 디바이스 할당 정보와 `RSMD` 상태를 결합해 **서빙 엔드포인트(Pod) 단위**로 상태를 판정한다. 할당된 카드 중 하나라도 `P6`/`P10`(Thermal Throttling)이거나 하트비트가 지연(`> 15s`)되면 가중치를 감쇠(`DEGRADED`)하고, `P12`(System Abort/Hang)·`rbln_npu_health == 1`·`status == fault|not_found`·`TDR_EVENT`/`CP_EVENT`/`RSD_HARD_RESET` 발생 또는 하트비트 만료(`> 30s`) 시 가중치를 `0`으로 차단(`CIRCUIT_OPEN`)하며, 모든 할당 카드가 정상 상태(`P2`/`P4`/`P14` 및 `ready|busy`, `rbln_npu_health == 0`)로 연속 복구된 뒤에만 트래픽을 재개한다.
 7. **2단계 라우팅 계약**: 라우팅은 **모델 선택(`ModelRouter`) → 엔드포인트 선택(`EndpointRouter`)** 순서로만 수행한다. `ModelRouter`는 요청 본문을 수정하지 않고 설정된 규칙과 폴백 체인으로 실제 모델을 결정한다. 모델 간 폴백은 클라이언트에 첫 바이트를 보내기 전에만 허용하며 스트리밍 도중에는 전환하지 않는다. 폴백 대상(1순위가 아닌 모델)이 생성한 응답은 캐시에 저장하지 않는다.
-8. **비동기 런타임 논블로킹 규칙**: `gateway`의 `tokio` I/O 워커 스레드에서는 CPU 집약 작업(ONNX 추론, 토크나이징, 대용량 해싱)이나 블로킹 호출을 직접 수행하지 않으며 유한 크기(bounded) 전용 실행 풀로 격리한다. 실행 풀 포화 또는 타임아웃 시 스테이지별 명시적 정책(보안 필터 기본값 `fail_closed`)을 따른다.
+8. **비동기 런타임 논블로킹 규칙**: `gateway`의 `tokio` I/O 워커 스레드에서는 CPU 집약 작업(ONNX 추론, 토크나이징, 대용량 해싱, 이미지 헤더 디코딩)이나 블로킹 호출을 직접 수행하지 않으며 유한 크기(bounded) 전용 실행 풀로 격리한다. 실행 풀 포화 또는 타임아웃 시 스테이지별 명시적 정책(보안 필터 기본값 `fail_closed`)을 따른다.
+9. **태스크·모달리티 경계 및 미디어 비신뢰 원칙**: 모든 등록 모델과 가상 모델은 단일 `task`(`chat` | `embedding` | `rerank` | `audio_transcription`)와 허용 입력 `modalities`(`text`, `image`, `audio`)를 선언하며, 엔드포인트 태스크 불일치나 미허용 모달리티 입력은 업스트림 호출 전에 `400`으로 거절한다. 이미지 입력(`image_url`)은 SSRF 방지를 위해 인라인 `data:` URI와 명시적 허용 호스트(`allowed_image_hosts`)만 통과시키고 사설·메타데이터 IP 대역 연결을 차단한다(§3.9).
 
 ---
 
@@ -23,11 +24,11 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 
 | 컴포넌트 | 경로 (예정) | 언어 / 런타임 | 책임 경계 |
 |----------|-------------|---------------|-----------|
-| `common` | `crates/nopsy-common/` | Rust 라이브러리 | 컴포넌트 간 공유 도메인 스키마(`CanonicalChatRequest`, `NpuEndpointHealthSnapshot`, `AuditRecord`), 해시 규약, 핵심 플러그인 trait 정의 |
+| `common` | `crates/nopsy-common/` | Rust 라이브러리 | 컴포넌트 간 공유 도메인 스키마(`CanonicalRequest`[`chat`·`embedding`·`rerank`·`audio_transcription`], `ModelSpec`, `NpuEndpointHealthSnapshot`, `AuditRecord`), 해시 규약, 핵심 플러그인 trait 정의 |
 | `proto` | `crates/nopsy-proto/` | Rust (`tonic`, `prost`) | 벤더링된 `rbln_services.proto` 스키마 및 gRPC 생성 코드 버전 관리 |
-| `gateway` | `crates/nopsy-gateway/` | Rust (`axum`, `hyper`, `tokio`) | OpenAI·Ollama 호환 HTTP/SSE 인그레스, `VirtualKey` 인증·쿼터·일 단위 사용량 집계·Prometheus 메트릭, 2단계 스트리밍 가드레일, 3계층 캐시(L1/L2/L3), 규칙 기반 모델 라우팅·폴백, Prefix-Affinity & 헬스 인식 엔드포인트 라우팅 |
+| `gateway` | `crates/nopsy-gateway/` | Rust (`axum`, `hyper`, `tokio`) | OpenAI·Cohere Rerank·Ollama 호환 인그레스, `VirtualKey` 인증·쿼터·일 단위 사용량 집계·Prometheus 메트릭, 멀티모달 검증 및 2단계 스트리밍 가드레일, 3계층 캐시(L1/L2/L3), 규칙 기반 모델 라우팅·폴백, Prefix-Affinity & 헬스 인식 엔드포인트 라우팅 |
 | `telemetry` | `crates/nopsy-telemetry/` | Rust (`tonic`, OTel) | 노드별 `RSMD` gRPC 및 Kubelet `PodResourcesLister` 수집, Pod별 NPU 상태 스냅샷을 `Valkey`로 발행, Prometheus/OTLP 메트릭 익스포트 |
-| `deploy` | `deploy/k8s/base/` | Kustomize (K8s) | `gateway`·`telemetry`·`Valkey` 매니페스트와 `vllm-rbln` 서빙 예시(`ATOM`: `optimum`, `Rebel100`: `vllm`), 컴파일 캐시 RWX PVC 및 Warm-up `Job`, NPU 리소스 요청. 하부 클러스터·드라이버·NPU Operator는 Rebellions `RCNS`가 제공하며 Nopsy 범위 밖이다. |
+| `deploy` | `deploy/k8s/base/` | Kustomize (K8s) | `gateway`·`telemetry`·`Valkey` 매니페스트와 태스크별 `vllm-rbln` 서빙 예시(`--model-impl vllm\|transformers` 명시: LLM·VLM·Pooling·Whisper), 컴파일 캐시 RWX PVC 및 Warm-up `Job`, NPU 리소스 요청. 하부 클러스터·드라이버·NPU Operator는 Rebellions `RCNS`가 제공하며 Nopsy 범위 밖이다. |
 
 ---
 
@@ -37,15 +38,17 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 
 `gateway`는 공개 인그레스 포트에서 OpenAI 호환 및 Ollama 호환 엔드포인트를 노출하고 내부 정규화 타입으로 변환해 처리한다(`POST /v1/responses`는 MVP 범위에서 제외한다).
 
-- **OpenAI 호환 경로**:
-  - `POST /v1/chat/completions` (단건 JSON 및 `stream: true` SSE; 업스트림 스트리밍 호출 시 토큰 정산을 위해 `stream_options: {"include_usage": true}`를 강제 주입)
-  - `POST /v1/embeddings`
-  - `GET /v1/models`
+- **OpenAI 및 Rerank 호환 경로**:
+  - `POST /v1/chat/completions` (`task == chat`; 텍스트 및 `image` 모달리티 허용 모델의 `image_url` VLM 지원. 단건 JSON 및 `stream: true` SSE; 스트리밍 호출 시 토큰 정산을 위해 `stream_options: {"include_usage": true}` 강제 주입)
+  - `POST /v1/embeddings` (`task == embedding`; 텍스트 입력 및 `Qwen3-VL-Embedding` 등 멀티모달 임베딩의 `messages` 내 `image_url` 지원, 업스트림 `--runner pooling` 프록시)
+  - `POST /v1/rerank` (`task == rerank`; Cohere·Jina·vLLM 호환 `{"model","query","documents","top_n"}` 스키마 및 `Qwen3-VL-Reranker` 멀티모달 문서 지원, 업스트림 `/v1/rerank` 프록시)
+  - `POST /v1/audio/transcriptions` (`task == audio_transcription`; `multipart/form-data` 오디오 파일 업로드, 업스트림 `vllm-rbln[audio]` `/v1/audio/transcriptions` 프록시)
+  - `GET /v1/models` (실제 모델·가상 모델 카탈로그와 확장 필드 `x_nopsy_task`, `x_nopsy_modalities` 반환)
 - **Ollama 호환 경로** (`vllm-rbln` 백엔드로 프록시 변환):
-  - `POST /api/chat` (`stream` 기본값 `true` NDJSON ↔ 내부 SSE 청크 양방향 변환)
-  - `POST /api/generate`
+  - `POST /api/chat` (`stream` 기본값 `true` NDJSON ↔ 내부 SSE 청크 양방향 변환, `images` base64 배열 → `data:` URI `image_url` 변환 포함)
+  - `POST /api/generate` (`images` base64 변환 포함)
   - `POST /api/embed`
-  - `GET /api/tags` (등록된 `model_alias` 카탈로그 반환)
+  - `GET /api/tags` (`task`가 `chat` 또는 `embedding`인 모델만 반환)
 - **응답 헤더 및 스트리밍 가드레일 종료 규약**:
   - `x-nopsy-request-id`: UUIDv7 요청 식별자
   - `x-nopsy-cache-status`: `HIT_L1` | `HIT_L2` | `HIT_L3` | `MISS` | `BYPASS`
@@ -91,13 +94,14 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 - **캐시 강제 우회(`BYPASS`) 조건**:
   1. 입력 가드레일이 `BLOCKED` 또는 `REDACTED`(Round-trip PII/시크릿 감지 1건 이상)로 판정한 요청.
   2. `Cache-Control: no-cache` 헤더 포함 또는 `temperature > cache_max_temperature` 비결정적 샘플링 요청.
-  3. **L3 시맨틱 캐시 한정 추가 우회**: 멀티턴 대화(`user` 역할 메시지 2개 이상 또는 `tool` 역할 메시지 포함) 및 `tool_choice != "none"` 요청은 문맥 오적중 방지를 위해 L1·L2 Exact 캐시만 조회하고 L3는 `BYPASS`한다.
-- **적재(Write) 허용 조건**: 출력 가드레일 개입이 `ALLOW`이고, `finish_reason == "stop"`으로 정상 완결되었으며, 직렬화 응답 크기가 `max_cacheable_response_bytes`(기본 `262144` 바이트) 이하인 응답만 캐시에 저장한다.
+  3. `rerank`·`audio_transcription` 태스크 요청, 또는 `image`·`audio` 모달리티 입력이 1개 이상 포함된 요청(§1.9, §3.9).
+  4. **L3 시맨틱 캐시 한정 추가 우회**: `embedding` 태스크 요청(L1·L2 Exact만 허용), 멀티턴 `chat` 대화(`user` 역할 메시지 2개 이상 또는 `tool` 역할 메시지 포함) 및 `tool_choice != "none"` 요청은 L1·L2 Exact 캐시만 조회하고 L3는 `BYPASS`한다.
+- **적재(Write) 허용 조건**: 출력 가드레일 개입이 `ALLOW`(또는 출력 스캔 비대상 태스크)이고, `chat`은 `finish_reason == "stop"`, 텍스트 전용 `embedding`은 `200 OK`로 정상 완결되었으며, 직렬화 응답 크기가 `max_cacheable_response_bytes`(기본 `262144` 바이트) 이하인 응답만 캐시에 저장한다.
 - **네임스페이스 해시 (`namespace_hash`)**:
-  - `SHA256(tenant_id || "\0" || model_alias || "\0" || system_prompt_hash || "\0" || tools_schema_hash || "\0" || guard_policy_version)`
+  - `SHA256(tenant_id || "\0" || task || "\0" || model_alias || "\0" || system_prompt_hash || "\0" || tools_schema_hash || "\0" || guard_policy_version)` (`embedding`은 `system_prompt_hash`·`tools_schema_hash`를 빈 값으로 고정)
 - **L1 (`moka`) & L2 (`Valkey`) Exact 키**:
-  - `nopsy:cache:v1:{namespace_hash}:{SHA256(normalized_messages || canonical_sampling_params)}`
-  - `canonical_sampling_params` 필수 포함 필드: `temperature`, `top_p`, `max_tokens`(`max_completion_tokens`), `stop`, `response_format`, `tool_choice`, `seed`.
+  - `chat`: `nopsy:cache:v1:{namespace_hash}:{SHA256(normalized_messages || canonical_sampling_params)}` (`canonical_sampling_params` 필수 필드: `temperature`, `top_p`, `max_tokens`/`max_completion_tokens`, `stop`, `response_format`, `tool_choice`, `seed`)
+  - `embedding` (텍스트 전용): `nopsy:cache:v1:{namespace_hash}:{SHA256(normalized_inputs || encoding_format || dimensions)}`
 - **L3 (`VectorStore` trait) Semantic Entry 및 만료 처리**: 구현체(Valkey Search / pgvector / 프로세스 내 HNSW / Qdrant)는 M4 착수 전 벤치마크로 확정한다([ROADMAP.md](ROADMAP.md) §3). 어떤 구현체든 아래 계약을 만족해야 한다.
   - 조회 시 필수 필터: `namespace_hash == <hash>` AND `expires_at_unix_ms > <now>` 조건 하에 `cosine_similarity >= similarity_threshold` (기본 `0.94`).
   - `response_valkey_ref` 본문 조회 시 Valkey TTL 만료로 키가 없으면 Miss로 처리하고 비동기 백그라운드 태스크로 해당 벡터 엔트리를 삭제(Lazy Eviction)한다. 구현체가 키 단위 TTL을 네이티브로 지원하면 이 정리 경로는 생략할 수 있다.
@@ -127,6 +131,7 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
   "tenant_id": "ten_core",
   "key_id": "vk_01j...",
   "protocol": "openai_chat",
+  "task": "chat",
   "model_alias": "exaone-3.5-32b",
   "cache_status": "BYPASS",
   "guardrail": {
@@ -198,35 +203,77 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
   - `DEGRADED` (`weight_multiplier = 0.25`): 할당된 디바이스 중 하나 이상이 `P6`/`P10`(Thermal Throttling)이거나, `vllm_queue_waiting`이 소프트 임계치를 초과하거나, 스냅샷 경과 시간이 `15s < age <= 30s`(Heartbeat 지연).
   - `CIRCUIT_OPEN` (`weight_multiplier = 0.0`): 할당된 디바이스 중 하나라도 `P12`(System Abort/Hang), `status == fault|not_found`, `rbln_npu_health == 1`, `TDR_EVENT`·`CP_EVENT`·`RSD_HARD_RESET` 수신, 또는 스냅샷 경과 시간 `> 30s`/Valkey 키 만료 시 즉시 전환. 이후 연속 6회(`30s`) 정상 스냅샷(`P2`/`P4`/`P14` & `ready|busy` & `rbln_npu_health == 0`) 확인 시 `DEGRADED`를 거쳐 `HEALTHY`로 복귀.
 - **Prefix-Affinity 및 핫스팟 방지 라우팅 규칙**:
-  - `system_prompt`와 `tools` 정규화 바이트 합이 최소 길이(`64` 바이트) 이상이면 `prefix_hash = fnv1a_64(system_prompt || tools_canonical_json)` 기반 Bounded-Load Consistent Hashing으로 라우팅한다.
-  - 둘 다 비어 있거나 `64` 바이트 미만인 경우 동일 해시 쏠림(Hotspot)을 막기 위해 `HEALTHY` 풀 내 **Least-Loaded (`vllm_queue_waiting + local_inflight` 최소)** 엔드포인트로 라우팅한다.
+  - KV 프리픽스 캐시가 없는 `embedding`·`rerank`(`--runner pooling`) 및 `audio_transcription` 태스크는 항상 `HEALTHY` 풀 내 **Least-Loaded (`vllm_queue_waiting + local_inflight` 최소)** 엔드포인트로 라우팅한다.
+  - `chat` 태스크에서 `system_prompt`와 `tools` 정규화 바이트 합이 최소 길이(`64` 바이트) 이상이면 `prefix_hash = fnv1a_64(system_prompt || tools_canonical_json)`(이미지 바이트 제외) 기반 Bounded-Load Consistent Hashing으로 라우팅하고, `64` 바이트 미만이면 핫스팟 방지를 위해 **Least-Loaded**로 라우팅한다.
 
 ### 3.6 컴파일 캐시 운영 계약 (`vllm-rbln` 네이티브 캐시)
 
-- **캐시 키·재사용 판정은 `vllm-rbln`이 소유한다.** 키에는 `max_model_len`, `block_size`, `max_num_seqs`, `max_num_batched_tokens`, `kv_cache_dtype`, PP/DP 정도, 가중치 식별자(HF 커밋), `rebel-compiler` major.minor 버전, NPU 타입 등이 포함된다(`vllm-rbln 0.12.1` 기준, 버전마다 규칙이 바뀔 수 있으므로 Nopsy는 이 계산식을 복제하지 않는다). 저장 위치는 `VLLM_CACHE_ROOT`(`vllm` 구현: `rbln/*.bin`, `optimum` 구현: `compiled_models/<name>/*.rbln`)이다.
+- **캐시 키·재사용 판정은 `vllm-rbln`이 소유한다.** 키에는 `max_model_len`, `block_size`, `max_num_seqs`, `max_num_batched_tokens`, `kv_cache_dtype`, PP/DP/RSD 디바이스 수(`--rbln-num-devices-per-local-rank`), 멀티모달 비전 인코더 설정(`--additional-config` 내 `optimum_overrides.visual`: `num_devices`, `max_seq_len` 및 `--mm-processor-kwargs`의 `min_pixels`·`max_pixels`), Pooling 설정(`--runner pooling`, `--pooler-config`), 가중치 식별자(HF 커밋), `rebel-compiler` major.minor 버전, NPU 타입 등이 포함된다(`vllm-rbln 0.12.1` 기준, 버전마다 규칙이 바뀔 수 있으므로 Nopsy는 이 계산식을 복제하지 않는다). 저장 위치는 `VLLM_CACHE_ROOT`(`vllm` 구현: `rbln/*.bin`, `transformers` 구현: `compiled_models/<name>/*.rbln`)이다.
 - **공유 볼륨**: 같은 역할의 모든 서빙 Pod는 하나의 `ReadWriteMany` PVC를 `VLLM_CACHE_ROOT`로 마운트한다. PVC는 Helm/Kustomize 삭제 시에도 보존(`resource-policy: keep` 상당)한다.
 - **Warm-up `Job` → 서빙 `Deployment` 순서**: 최초 배포 또는 모델·서빙 옵션·SDK 버전 변경 시, 서빙과 **동일한 이미지·동일한 서빙 옵션**으로 replica 1의 Warm-up `Job`(서버 기동 후 warm-up 완료 시 종료; 캐시는 warm-up 성공 후에만 저장됨)을 먼저 실행하고, 완료 후 Deployment를 목표 replica로 확장한다.
 - **무효화 규칙**: `rebel-compiler` major.minor 또는 캐시 키 옵션이 바뀌면 재컴파일이 발생하므로 Warm-up `Job`을 다시 실행한다. 캐시 용량 초과(`Disk quota exceeded`)에 대비해 PVC 크기를 모델 크기·PP 정도에 맞춰 사전 산정한다.
 
-### 3.7 `ModelRouter` 가상 모델·규칙·폴백 계약
+### 3.7 `ModelRouter` 모델 카탈로그·가상 모델·규칙·폴백 계약
 
-- **설정 공급**: `models.yaml`(K8s `ConfigMap`)을 `keys.yaml`과 같은 방식(`notify` + `ArcSwap`)으로 무중단 핫 리로드한다. `GET /v1/models`·`GET /api/tags`는 실제 모델과 가상 모델을 함께 노출한다.
+- **설정 공급**: `models.yaml`(K8s `ConfigMap`)은 실제 모델 카탈로그(`models`)와 가상 모델(`virtual_models`)을 함께 선언하며 `keys.yaml`과 같은 방식(`notify` + `ArcSwap`)으로 무중단 핫 리로드한다.
+- **태스크·모달리티 일치 검사**:
+  - 모든 `models`와 `virtual_models`는 `task`(`chat` | `embedding` | `rerank` | `audio_transcription`, 기본 `chat`)를 가지며, `virtual_models`의 모든 `targets`는 동일한 `task`여야 한다(설정 로드 시 검증).
+  - 호출된 HTTP 경로의 태스크와 모델 `task`가 다르거나, 요청에 포함된 입력 모달리티(`image`, `audio`)가 대상 모델의 `modalities`(기본 `[text]`)에 없으면 `400`(`code: "unsupported_task_or_modality"`)을 반환한다.
 - **해석 순서**:
   1. 요청 `model`이 실제 모델이면 그대로 사용하고, 가상 모델이면 `rules`를 위에서부터 평가해 **처음 일치한 규칙**의 `targets`를 쓴다. 일치하는 규칙이 없으면 `default_targets`를 쓴다.
-  2. `targets` 중 `max_model_len < 추정 입력 토큰 + max_tokens`인 모델은 제외한다.
+  2. `targets` 중 요청 모달리티를 지원하지 않는 모델과 `max_model_len < 추정 입력 토큰(이미지 토큰 포함) + max_tokens`인 모델은 제외한다.
   3. 남은 `targets`를 `tier`(기본 `0`) 오름차순으로 시도한다. 같은 `tier`에 여러 모델이 있으면 `weight`(기본 `1`) 비율로 하나를 고르고, 실패하면 다음 `tier`로 넘어간다.
-- **규칙 조건 (모두 AND, 생략 시 무조건 일치)**: `min_input_tokens`, `max_input_tokens`(`TokenEstimator` 기준), `has_tools`, `tenant_ids`, `route_hint`(요청 헤더 `x-nopsy-route-hint` 값과 일치).
+- **규칙 조건 (모두 AND, 생략 시 무조건 일치)**: `min_input_tokens`, `max_input_tokens`(`TokenEstimator` 기준), `has_tools`, `has_images`, `tenant_ids`, `route_hint`(요청 헤더 `x-nopsy-route-hint` 값과 일치).
 - **폴백 트리거**: 대상 모델의 모든 엔드포인트가 `CIRCUIT_OPEN`, 업스트림 연결 실패·타임아웃, 응답 헤더 전 `429`/`5xx`. `4xx`(`429` 제외)는 폴백하지 않고 그대로 반환한다. 시도 횟수는 `max_fallback_attempts`(기본 `2`)로 제한한다.
 - **쿼터·캐시와의 관계**:
   - `VirtualKey.allowed_models`는 클라이언트가 요청한 이름(가상 모델 포함)으로 검사한다. 가상 모델을 허용받으면 그 대상 모델 사용도 허용된다.
-  - TPM 정산은 실제 사용량(`usage`) 기준이다.
+  - TPM 정산은 실제 사용량(`usage`, §3.9 참조) 기준이다.
   - 캐시 네임스페이스의 `model_alias`는 요청한 이름을 쓰고, 1순위 대상이 생성한 응답만 저장한다(§1.7).
 
 ```yaml
+models:
+  - name: exaone-3.5-32b
+    task: chat
+    modalities: [text]
+    model_impl: transformers
+    max_model_len: 32768
+  - name: qwen3-vl-8b
+    task: chat
+    modalities: [text, image]
+    model_impl: transformers
+    max_model_len: 262144
+    mm_limits: { max_images: 4, max_image_bytes: 10485760, max_pixels: 4194304 }
+  - name: bge-m3
+    task: embedding
+    modalities: [text]
+    model_impl: transformers
+    max_model_len: 8192
+  - name: qwen3-vl-embedding-2b
+    task: embedding
+    modalities: [text, image]
+    model_impl: transformers
+    max_model_len: 32768
+    mm_limits: { max_images: 4, max_image_bytes: 10485760, max_pixels: 4194304 }
+  - name: bge-reranker-v2-m3
+    task: rerank
+    modalities: [text]
+    model_impl: transformers
+    max_model_len: 8192
+  - name: whisper-large-v3-turbo
+    task: audio_transcription
+    modalities: [audio]
+    model_impl: transformers
+    max_model_len: 448
+
 virtual_models:
   - name: auto-chat
+    task: chat
     max_fallback_attempts: 2
     rules:
+      - name: vision
+        when: { has_images: true }
+        targets:
+          - { model: qwen3-vl-8b, tier: 0 }
       - name: long-context
         when: { min_input_tokens: 8000 }
         targets:
@@ -247,13 +294,13 @@ virtual_models:
 ### 3.8 `gateway` Prometheus 메트릭 계약
 
 - **노출 경로**: 인증 없는 `metrics_listener`(별도 바인드 포트, ClusterIP/localhost 전용)의 `GET /metrics`. 공개 리스너에는 `/metrics`를 두지 않는다(§1.3).
-- **라벨 카디널리티 규칙**: 허용 라벨은 `tenant_id`, `model`(`resolved_model`), `protocol`, `cache_status`, `stage`, `action`, `reason`, `status_class`로 한정한다. `key_id`·`request_id`·프롬프트 파생 값은 라벨로 쓰지 않는다(키 단위 사용량은 §3.2 `nopsy:usage:*` 및 `AuditRecord`).
+- **라벨 카디널리티 규칙**: 허용 라벨은 `tenant_id`, `task`, `model`(`resolved_model`), `protocol`, `cache_status`, `stage`, `action`, `reason`, `status_class`로 한정한다. `key_id`·`request_id`·프롬프트 파생 값은 라벨로 쓰지 않는다(키 단위 사용량은 §3.2 `nopsy:usage:*` 및 `AuditRecord`).
 
 | 메트릭 | 타입 | 라벨 |
 |--------|------|------|
-| `nopsy_requests_total` | counter | `tenant_id`, `model`, `protocol`, `status_class`, `cache_status` |
-| `nopsy_tokens_total` | counter | `tenant_id`, `model`, `type`(`prompt`\|`completion`) |
-| `nopsy_request_duration_seconds` | histogram | `model`, `protocol` |
+| `nopsy_requests_total` | counter | `tenant_id`, `task`, `model`, `protocol`, `status_class`, `cache_status` |
+| `nopsy_tokens_total` | counter | `tenant_id`, `task`, `model`, `type`(`prompt`\|`completion`) |
+| `nopsy_request_duration_seconds` | histogram | `task`, `model`, `protocol` |
 | `nopsy_ttft_seconds` | histogram | `model` |
 | `nopsy_guardrail_actions_total` | counter | `stage`(`input`\|`output`), `action`(`ALLOW`\|`REDACTED`\|`BLOCKED`) |
 | `nopsy_quota_rejections_total` | counter | `tenant_id`, `reason`(`rpm`\|`tpm`\|`inflight`\|`daily_budget`) |
@@ -261,3 +308,22 @@ virtual_models:
 | `nopsy_inflight_streams` | gauge | `tenant_id` |
 
 NPU·`vllm` 메트릭은 `telemetry`(§3.5)가 별도로 노출하며 `gateway`는 이를 중복 수집하지 않는다.
+
+### 3.9 태스크·모달리티별 게이트웨이 처리 및 미디어 보안 계약
+
+Rebellions Model Zoo(`rbln-model-zoo v0.12.1`) 및 `vllm-rbln 0.12.1` 정식 레시피 기준 5종 워크로드는 아래 규약으로 처리한다.
+
+| 워크로드 (`task` + `modalities`) | 대표 RBLN 레시피 모델 | 엔드포인트 및 런타임 경로 | 가드레일 범위 | 캐시 정책 | 쿼터·사용량 정산 |
+|----------------------------------|-----------------------|---------------------------|---------------|-----------|------------------|
+| **Text LLM** (`chat`, `[text]`) | `EXAONE-3.5`, `A.X-4.0-Light`/`K2`, `DeepSeek-V3.2`/`R1-Distill`, `Qwen2.5/3`, `Llama-3.1/3.3`, `Midm-2.0` | `/v1/chat/completions`, `/api/chat`, `/api/generate` (`vllm`[CR13] \| `transformers`[공통]) | 입력 + 스트리밍 출력 (PII Vault·ONNX) | L1·L2 Exact + 싱글턴 L3 Semantic | 입력 선차감 → `usage` 입력+출력 정산 |
+| **VLM** (`chat`, `[text, image]`) | `EXAONE-4.5-33B`, `Qwen2.5/3-VL`, `Qwen3.5~3.8`, `Gemma-3/4`, `Llama-Guard-4-12B`, `Llava`, `Pixtral`, `SmolVLM` | `/v1/chat/completions`, `/api/chat`, `/api/generate` (`vllm`[CR13 일부] \| `transformers`[공통]) | 텍스트 파트 입력 + 스트리밍 출력 | 강제 `BYPASS` | 텍스트 + 이미지 픽셀 보수적 선차감 → `usage` 정산 |
+| **Embedding** (`embedding`, `[text]` \| `[text, image]`) | `bge-m3`(dense), `multilingual-e5-base`, `Qwen3-Embedding`, `Qwen3-VL-Embedding-2B/8B` | `/v1/embeddings`, `/api/embed` (`--runner pooling`, `transformers`) | 텍스트 입력 스캔 (출력 스캔 생략; `REDACTED` 시 원문 대신 가명 텍스트 임베딩) | 텍스트 전용은 L1·L2 Exact 허용, 이미지 포함 시 `BYPASS` | 입력 토큰만 선차감·정산 (`completion_tokens = 0`) |
+| **Reranker** (`rerank`, `[text]` \| `[text, image]`) | `bge-reranker-v2-m3`/`base`/`large`, `Qwen3-Reranker`, `Qwen3-VL-Reranker-2B/8B` | `/v1/rerank` (`--runner pooling`, `transformers`) | `query`·`documents` 텍스트 입력 스캔 (출력 스캔 생략) | 강제 `BYPASS` | `query + documents` 입력 토큰만 선차감·정산 (`completion_tokens = 0`) |
+| **Speech-to-Text** (`audio_transcription`, `[audio]`) | `whisper-tiny` ~ `whisper-large-v3-turbo` | `/v1/audio/transcriptions` (`vllm-rbln[audio]`, `transformers`) | 선택적 `prompt` 입력 스캔 + 전사 결과 텍스트 출력 스캔(단건) | 강제 `BYPASS` | 오디오 길이(헤더 초당 `25` 토큰 환산, 파싱 불가 시 바이트 상한 비례) 선차감 → 응답 `usage` 또는 환산값 정산 |
+
+- **이미지 입력(`image_url`) 검증 및 SSRF 차단**:
+  1. **허용 소스**: 기본은 인라인 `data:image/{png,jpeg,webp};base64,...`만 허용한다. 원격 URL은 게이트웨이 설정 `allowed_image_hosts`(내부 S3/오브젝트 스토리지 도메인 allowlist, `https` 전용)에 정확히 일치할 때만 허용하며, `gateway`가 직접 검증·다운로드하여 `data:` URI로 인라인 변환한 뒤 업스트림 `vllm-rbln`에 전달한다(`vllm-rbln` Pod의 외부 네트워크 직접 호출 및 DNS 리바인딩 차단; 해석된 IP가 루프백·사설·링크로컬·클라우드 메타데이터 `169.254.169.254` 대역이면 즉시 `400`/`403` 거절).
+  2. **크기·해상도 사전 가드 (`mm_limits`)**: 업스트림 `--limit-mm-per-prompt`·`optimum_overrides.visual.max_seq_len`·`max_pixels` 한도를 넘어 엔진 오류가 나는 것을 막기 위해, 전용 실행 풀에서 이미지 개수(`max_images`), 디코딩 바이트(`max_image_bytes`), 이미지 헤더 기준 `width * height <= max_pixels`를 사전 검사하고 초과 시 `400`으로 거절한다.
+  3. **이미지 토큰 추정**: 선차감 시 이미지당 `ceil((width * height) / 784)` 토큰(28×28 패치 기준 보수적 근사)을 입력 토큰에 합산하고, 응답의 `usage.prompt_tokens`로 최종 정산한다.
+- **오디오 업로드 상한**: `/v1/audio/transcriptions`의 `multipart/form-data` 본문은 `max_audio_upload_bytes`(기본 `26214400`, 25 MiB) 및 허용 확장자/매직바이트(`wav`, `mp3`, `flac`, `m4a`, `ogg`, `webm`)를 스트리밍 단계에서 검사한다.
+- **비텍스트 유해성 한계 명시**: 텍스트 DFA·ONNX 가드레일은 이미지 픽셀이나 오디오 파형 내부의 시각·음성 유해성을 직접 판독하지 않는다(고위험 테넌트의 시각 안전 검사는 Post-M5에서 `Llama-Guard-4-12B` 보조 판정 연동으로 확장).
