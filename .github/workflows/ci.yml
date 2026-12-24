@@ -51,3 +51,34 @@ jobs:
       - run: cargo test -p nopsy-operator --test kind -- --include-ignored
         env:
           NOPSY_TEST_KUBE_CONTEXT: kind-nopsy-test
+
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz | tar xz kubeconform
+          sudo mv kubeconform /usr/local/bin/
+      - name: kustomize build + schema validation
+        run: |
+          kubectl kustomize deploy/k8s/base > /tmp/base.yaml
+          kubectl kustomize deploy/k8s/base/samples > /tmp/samples.yaml
+          # NopsyModel CRD 스키마는 아래 kind 서버 dry-run으로 검증한다.
+          kubeconform -strict -ignore-missing-schemas -summary /tmp/base.yaml /tmp/samples.yaml
+      - uses: helm/kind-action@v1
+        with:
+          cluster_name: nopsy-manifests
+          node_image: kindest/node:v1.34.0
+      - name: server-side dry-run (CRD 스키마 포함)
+        run: |
+          kubectl apply -f deploy/k8s/base/namespace.yaml -f deploy/k8s/base/crd/nopsymodels.nopsy.ai.yaml
+          kubectl wait --for=condition=Established crd/nopsymodels.nopsy.ai --timeout=60s
+          kubectl apply --server-side --dry-run=server -f /tmp/base.yaml
+          kubectl apply --server-side --dry-run=server -f /tmp/samples.yaml
+
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: deploy/smoke/smoke.sh

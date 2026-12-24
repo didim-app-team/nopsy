@@ -1,0 +1,8 @@
+# 토큰: nopsy_vk_smoke_smoke-secret  (스모크 전용, 실서비스 금지)
+- key_id: vk_smoke
+  tenant_id: smoke
+  secret_sha256: 6f3e0d84251a67b44e616aad90f99f1fe01a3fcab8aa0688637aa3d72db01d8c
+  allowed_models: [smoke-model]
+  rpm_limit: 600
+  tpm_limit: 100000
+  max_concurrent_streams: 4

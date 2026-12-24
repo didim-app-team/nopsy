@@ -1,0 +1,35 @@
+# 쿼터·캐시 L2·헬스 스냅샷 저장소. 영속성이 필요 없는 휘발성 상태만 둔다(재시작 시 쿼터 카운터·캐시 초기화).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: valkey
+  namespace: nopsy-serving
+  labels: {app.kubernetes.io/name: valkey}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: valkey}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: valkey}
+    spec:
+      containers:
+        - name: valkey
+          image: valkey/valkey:8-alpine
+          args: ["--save", "", "--appendonly", "no"]
+          ports: [{name: redis, containerPort: 6379}]
+          readinessProbe:
+            exec: {command: [valkey-cli, ping]}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey
+  namespace: nopsy-serving
+spec:
+  selector: {app.kubernetes.io/name: valkey}
+  ports: [{name: redis, port: 6379, targetPort: redis}]

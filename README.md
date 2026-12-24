@@ -17,3 +17,11 @@ docker compose -f docker-compose.test.yml down
 ```
 
 게이트웨이 실행: [crates/nopsy-gateway/DESIGN.md](crates/nopsy-gateway/DESIGN.md) `## Commands`.
+
+## 배포
+
+Kubernetes 배포(operator·gateway·telemetry·Valkey, 모델 샘플)와 로컬 스모크는 [deploy/SETUP.md](deploy/SETUP.md).
+
+```bash
+deploy/smoke/smoke.sh        # Mock 서빙 → gateway 컨테이너 → 응답 (Docker 필요)
+```

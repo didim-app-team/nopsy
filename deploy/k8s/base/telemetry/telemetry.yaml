@@ -1,0 +1,75 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nopsy-telemetry
+  namespace: nopsy-serving
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: nopsy-telemetry
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: nopsy-telemetry
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: nopsy-telemetry}
+subjects: [{kind: ServiceAccount, name: nopsy-telemetry, namespace: nopsy-serving}]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nopsy-telemetry-config
+  namespace: nopsy-serving
+data:
+  telemetry.yaml: |
+    node_name: ""                        # NODE_NAME 환경변수(downward API)가 덮어쓴다
+    rsmd_endpoint: http://127.0.0.1:50051  # 호스트 RSMD(hostNetwork)
+    metrics_listen: 0.0.0.0:9400
+    valkey_url: redis://valkey.nopsy-serving.svc:6379
+    interval_secs: 5
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: nopsy-telemetry
+  namespace: nopsy-serving
+  labels: {app.kubernetes.io/name: nopsy-telemetry}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: nopsy-telemetry}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nopsy-telemetry}
+    spec:
+      serviceAccountName: nopsy-telemetry
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      # NPU 노드에만 배치: `kubectl label node <node> nopsy.ai/npu-node=true`
+      nodeSelector: {nopsy.ai/npu-node: "true"}
+      containers:
+        - name: telemetry
+          image: nopsy-telemetry:latest
+          imagePullPolicy: IfNotPresent
+          args: ["--config", "/etc/nopsy/telemetry.yaml"]
+          env:
+            - {name: RUST_LOG, value: info}
+            - name: NODE_NAME
+              valueFrom: {fieldRef: {fieldPath: spec.nodeName}}
+          ports: [{name: metrics, containerPort: 9400, hostPort: 9400}]
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/nopsy, readOnly: true}
+            - {name: podres, mountPath: /var/lib/kubelet/pod-resources, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: nopsy-telemetry-config}
+        - name: podres
+          hostPath: {path: /var/lib/kubelet/pod-resources, type: Directory}

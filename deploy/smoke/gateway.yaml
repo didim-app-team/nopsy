@@ -1,0 +1,7 @@
+listen: 0.0.0.0:8080
+valkey_url: redis://valkey:6379
+keys_file: /etc/nopsy/keys.yaml
+models_file: /etc/nopsy/models.yaml
+endpoints:
+  smoke-model: ["http://mock:8000"]
+cache: {}

@@ -1,0 +1,26 @@
+# 컨테이너 E2E 스모크: Mock 서빙 → gateway(이미지) → 응답. 실행: deploy/smoke/smoke.sh
+services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    healthcheck: {test: ["CMD", "valkey-cli", "ping"], interval: 1s, timeout: 2s, retries: 30}
+  mock:
+    image: python:3.13-alpine
+    command: ["python", "/mock_upstream.py"]
+    volumes: ["./mock_upstream.py:/mock_upstream.py:ro"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000')"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+  gateway:
+    build: {context: ../.., target: gateway}
+    image: nopsy-gateway:smoke
+    command: ["--config", "/etc/nopsy/gateway.yaml"]
+    ports: ["18080:8080"]
+    volumes:
+      - ./gateway.yaml:/etc/nopsy/gateway.yaml:ro
+      - ./keys.yaml:/etc/nopsy/keys.yaml:ro
+      - ./models.yaml:/etc/nopsy/models.yaml:ro
+    depends_on:
+      valkey: {condition: service_healthy}
+      mock: {condition: service_healthy}

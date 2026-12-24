@@ -1,0 +1,11 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# 모델 샘플(samples/)은 포함하지 않는다: `kubectl apply -k deploy/k8s/base/samples` 또는 개별 파일을 적용한다.
+resources:
+  - namespace.yaml
+  - crd/nopsymodels.nopsy.ai.yaml
+  - operator
+  - valkey
+  - gateway
+  - telemetry
+# 이미지 레지스트리·태그는 오버레이에서 `images:`로 치환한다.

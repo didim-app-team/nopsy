@@ -284,3 +284,22 @@ fn spec_change_changes_hash_and_warmup_name_but_replicas_do_not() {
     let changed = render(&nm).unwrap();
     assert_ne!(changed.warmup.metadata.name, base.warmup.metadata.name);
 }
+
+#[test]
+fn samples_kustomization_lists_every_sample() {
+    let k: serde_yaml::Value =
+        serde_yaml::from_str(&std::fs::read_to_string(sample_dir().join("kustomization.yaml")).unwrap()).unwrap();
+    let mut listed: Vec<String> = k["resources"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    let mut files: Vec<String> = yaml_files(&sample_dir())
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    listed.sort();
+    files.sort();
+    assert_eq!(listed, files);
+}

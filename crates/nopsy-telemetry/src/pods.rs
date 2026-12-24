@@ -1,4 +1,4 @@
-//! 서빙 Pod 메타 조회. K8s API 구현은 M5.2에서 추가한다.
+//! 서빙 Pod 메타 조회. K8s API 구현은 `kube_pods`.
 
 use std::collections::BTreeMap;
 

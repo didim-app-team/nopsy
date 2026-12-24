@@ -3,6 +3,7 @@
 pub mod collector;
 pub mod config;
 pub mod exporter;
+pub mod kube_pods;
 pub mod podres;
 pub mod pods;
 pub mod publisher;

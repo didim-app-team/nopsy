@@ -4,8 +4,9 @@ use std::time::Duration;
 use nopsy_telemetry::collector::{Collector, CollectorConfig};
 use nopsy_telemetry::config::TelemetryConfig;
 use nopsy_telemetry::exporter::Exporter;
+use nopsy_telemetry::kube_pods::KubePodMeta;
 use nopsy_telemetry::podres::{AllocationSource, KubeletPodResources, StaticAllocations};
-use nopsy_telemetry::pods::StaticPodMeta;
+use nopsy_telemetry::pods::{PodMetaSource, StaticPodMeta};
 use nopsy_telemetry::publisher::{SnapshotSink, ValkeySink};
 use nopsy_telemetry::rsmd::RsmdSource;
 use nopsy_telemetry::vllm::HttpVllmSource;
@@ -20,24 +21,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (Some("--config"), Some(p)) => p,
         _ => "telemetry.yaml".to_string(),
     };
-    let cfg: TelemetryConfig = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
+    let cfg: TelemetryConfig = serde_yaml::from_str::<TelemetryConfig>(&std::fs::read_to_string(&path)?)?
+        .with_node_name_override(std::env::var("NODE_NAME").ok());
 
-    let (allocs, pods): (Arc<dyn AllocationSource>, _) = match &cfg.static_pods {
-        Some(sp) => (
-            Arc::new(StaticAllocations(sp.iter().map(|p| p.allocation()).collect())),
-            Arc::new(StaticPodMeta(sp.iter().map(|p| p.meta()).collect())),
-        ),
-        None => return Err("K8s Pod 조회는 아직 미구현(M5.2): static_pods를 지정하세요".into()),
-    };
-    let allocs: Arc<dyn AllocationSource> =
-        if cfg.static_pods.is_some() && std::path::Path::new(&cfg.podresources_socket).exists() {
+    let (allocs, pods): (Arc<dyn AllocationSource>, Arc<dyn PodMetaSource>) = match &cfg.static_pods {
+        Some(sp) => {
+            let statics: Arc<dyn AllocationSource> =
+                Arc::new(StaticAllocations(sp.iter().map(|p| p.allocation()).collect()));
+            let allocs: Arc<dyn AllocationSource> = if std::path::Path::new(&cfg.podresources_socket).exists() {
+                Arc::new(KubeletPodResources::connect_uds(
+                    &cfg.podresources_socket,
+                    &cfg.resource_name,
+                )?)
+            } else {
+                statics
+            };
+            (allocs, Arc::new(StaticPodMeta(sp.iter().map(|p| p.meta()).collect())))
+        }
+        None => (
             Arc::new(KubeletPodResources::connect_uds(
                 &cfg.podresources_socket,
                 &cfg.resource_name,
-            )?)
-        } else {
-            allocs
-        };
+            )?),
+            Arc::new(KubePodMeta::new(kube::Client::try_default().await?, &cfg.node_name)),
+        ),
+    };
 
     let mut collector = Collector::new(
         CollectorConfig::new(&cfg.node_name),

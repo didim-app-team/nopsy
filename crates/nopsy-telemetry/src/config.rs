@@ -55,9 +55,19 @@ pub struct TelemetryConfig {
     pub podresources_socket: String,
     #[serde(default = "default_resource")]
     pub resource_name: String,
-    /// 지정하면 Kubelet 대신 정적 Pod·할당을 쓴다(비-K8s 환경). K8s Pod 조회는 operator 마일스톤(M5.2)에서 추가.
+    /// 지정하면 K8s API 대신 정적 Pod 메타·할당을 쓴다(비-K8s 환경·테스트). 생략하면 K8s API(`KubePodMeta`) + Kubelet PodResources.
     #[serde(default)]
     pub static_pods: Option<Vec<StaticPod>>,
+}
+
+impl TelemetryConfig {
+    /// DaemonSet은 `NODE_NAME`(downward API)으로 노드 이름을 주입한다. 비어 있지 않으면 설정값을 덮어쓴다.
+    pub fn with_node_name_override(mut self, env: Option<String>) -> Self {
+        if let Some(n) = env.filter(|n| !n.is_empty()) {
+            self.node_name = n;
+        }
+        self
+    }
 }
 
 impl StaticPod {
@@ -83,6 +93,16 @@ impl StaticPod {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_name_env_overrides_only_when_non_empty() {
+        let c: TelemetryConfig = serde_yaml::from_str("node_name: \"\"\n").unwrap();
+        assert_eq!(c.with_node_name_override(Some("n9".into())).node_name, "n9");
+        let c: TelemetryConfig = serde_yaml::from_str("node_name: n1\n").unwrap();
+        assert_eq!(c.with_node_name_override(Some(String::new())).node_name, "n1");
+        let c: TelemetryConfig = serde_yaml::from_str("node_name: n1\n").unwrap();
+        assert_eq!(c.with_node_name_override(None).node_name, "n1");
+    }
 
     #[test]
     fn parses_minimal_and_static_config() {

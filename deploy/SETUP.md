@@ -1,0 +1,123 @@
+# Nopsy 배포 런북
+
+Kubernetes(NPU 노드 포함)에 Nopsy 스택(operator·gateway·telemetry·Valkey)과 `NopsyModel` 서빙을 올리는 절차. 설계·계약은 [ARCHITECTURE.md](../ARCHITECTURE.md), 컴포넌트 내부는 `crates/*/DESIGN.md`.
+
+> 실제 NPU 노드 배포·스모크(Rebel100 RoCE 포함)는 아직 수행하지 않았다. 아래 §8에 미검증 항목을 정리했다.
+
+## 1. 사전 요건
+
+| 항목 | 요건 |
+|------|------|
+| Kubernetes | **v1.34+** (DRA `resource.k8s.io/v1` GA) |
+| NPU 드라이버 | RCNS **NPU Operator를 DRA 모드**로 설치 — `DeviceClass npu.rebellions.ai`, 장치 속성 `productName`·`resource.kubernetes.io/pcieRoot` 노출, 호스트 RSMD(`:50051`) 실행 |
+| 스토리지 | **RWX** StorageClass(컴파일 캐시 PVC 공유). `NopsyModel.spec.compileCache.storageClassName`에 지정 |
+| 이미지 | `nopsy-gateway`·`nopsy-telemetry`·`nopsy-operator`(§2), 서빙 이미지(`repo.rebellions.ai/rebellions/rbln-serve:<tag>`; 오디오는 `vllm-rbln[audio]` 태그) |
+| (RDS 오프로딩) | CR13 + `lmcache-rbln` RDS: 노드 라벨 `rebellions.ai/rds.present=true`, `/dev/rblnfs*` 노출 |
+
+## 2. 이미지 빌드
+
+```bash
+docker build --target gateway   -t <registry>/nopsy-gateway:<tag>   .
+docker build --target telemetry -t <registry>/nopsy-telemetry:<tag> .
+docker build --target operator  -t <registry>/nopsy-operator:<tag>  .
+docker push ...   # 3개 모두
+```
+
+ONNX 가드레일·L3 시맨틱 캐시(`ml-onnx`)는 기본 이미지에 포함하지 않는다(모델·`libonnxruntime` 확정 후 별도 빌드).
+
+## 3. 스택 설치
+
+```bash
+kubectl label node <npu-node> nopsy.ai/npu-node=true       # telemetry DaemonSet 대상
+```
+
+레지스트리·태그는 오버레이에서 치환한다.
+
+```yaml
+# overlays/prod/kustomization.yaml
+resources: [../../deploy/k8s/base]
+images:
+  - {name: nopsy-gateway,   newName: <registry>/nopsy-gateway,   newTag: <tag>}
+  - {name: nopsy-telemetry, newName: <registry>/nopsy-telemetry, newTag: <tag>}
+  - {name: nopsy-operator,  newName: <registry>/nopsy-operator,  newTag: <tag>}
+```
+
+```bash
+kubectl apply -k overlays/prod
+kubectl -n nopsy-serving get pods
+```
+
+네임스페이스는 `nopsy-serving` 하나다. 모델 카탈로그 `ConfigMap`은 `NopsyModel`과 같은 네임스페이스에 있어야 하므로 gateway를 같은 곳에 둔다. gateway Pod는 operator가 첫 카탈로그를 쓸 때까지 `wait-catalog` init 컨테이너에서 대기한다(= 첫 `NopsyModel` 적용 전에는 `Init` 상태가 정상).
+
+## 4. 모델 배포
+
+`deploy/k8s/base/samples/`에 태스크별 예시가 있다(ATOM `transformers` LLM·VLM, CR13 `vllm` LLM, 임베딩, 리랭커, Whisper). 환경에 맞게 `image`·`compileCache.storageClassName`·`source.hfId/revision`을 고친 뒤 적용한다.
+
+```bash
+kubectl apply -f deploy/k8s/base/samples/exaone-3-5-32b.yaml
+kubectl -n nopsy-serving get nopsymodels          # PHASE: WarmingUp → Ready
+```
+
+`phase` 의미: `Invalid`(스펙 검증 실패, `status.message`에 모든 위반 사유) · `WarmingUp`(PVC 확보·Warm-up Job·롤아웃 진행) · `Ready` · `Degraded`(Warm-up 실패 — **기존 Deployment와 카탈로그는 유지**, `message`에 사유).
+
+- 최초 배포·스펙(이미지·모델·NPU·엔진·태스크) 변경 시 operator가 동일 이미지·인자로 Warm-up Job을 먼저 실행해 컴파일 캐시(RWX PVC)를 채운 뒤에만 Deployment를 롤아웃한다. `replicas` 변경은 Warm-up 없이 즉시 반영된다.
+- Cold Compile은 모델에 따라 수십 분~1시간이 걸린다(`startupProbe` 최대 1시간).
+- 게이트드 모델 등 Hugging Face 인증이 필요한 가중치는 현재 CR로 토큰을 주입할 수 없다: 캐시 PVC의 `/cache/hf`에 미리 받아 두거나 접근 가능한 미러를 쓴다.
+- CR을 지워도 컴파일 캐시 PVC(`<cr>-compile-cache`)는 남는다. 재배포 시 재사용되며, 불필요하면 `kubectl delete pvc`로 직접 지운다.
+
+## 5. 가상 키 발급
+
+gateway는 `nopsy-gateway-keys` Secret의 `keys.yaml`(빈 목록 `[]`이 기본)을 파일 변경 시 핫 리로드한다.
+
+```bash
+SECRET=$(openssl rand -hex 24)                 # '_' 가 없는 임의 문자열
+HASH=$(printf %s "$SECRET" | shasum -a 256 | cut -d' ' -f1)
+cat > keys.yaml <<YAML
+- key_id: vk_team_a
+  tenant_id: team-a
+  secret_sha256: $HASH
+  allowed_models: [exaone-3.5-32b]
+  rpm_limit: 600
+  tpm_limit: 200000
+  max_concurrent_streams: 8
+YAML
+kubectl -n nopsy-serving create secret generic nopsy-gateway-keys --from-file=keys.yaml --dry-run=client -o yaml | kubectl apply -f -
+# 클라이언트 토큰: nopsy_vk_team_a_$SECRET   (key_id = "vk_team_a")
+```
+
+필드 의미는 ARCHITECTURE.md §3.2. 키 파일은 Git에 커밋하지 않는다.
+
+## 6. 동작 확인
+
+```bash
+kubectl -n nopsy-serving port-forward svc/nopsy-gateway 8080:80 &
+curl -s localhost:8080/v1/models -H "authorization: Bearer nopsy_vk_team_a_$SECRET"
+curl -s localhost:8080/v1/chat/completions -H "authorization: Bearer nopsy_vk_team_a_$SECRET" \
+  -H 'content-type: application/json' \
+  -d '{"model":"exaone-3.5-32b","temperature":0,"messages":[{"role":"user","content":"안녕"}]}' -i
+```
+
+응답 헤더 `x-nopsy-cache-status`(`MISS`/`HIT_L1`/`HIT_L2`/`BYPASS`)·`x-nopsy-backend-pool`·`x-nopsy-resolved-model`로 경로를 확인한다. gateway 메트릭은 Pod의 `:9090/metrics`, telemetry는 `:9400/metrics`.
+
+엔드포인트는 telemetry가 서빙 Pod(`nopsy.ai/model` 라벨, Ready)별 스냅샷을 Valkey(`nopsy:health:endpoint:*`)에 게시하면 gateway가 발견한다. 스냅샷이 없으면 해당 모델은 라우팅 후보가 없어 실패한다 — `kubectl -n nopsy-serving logs ds/nopsy-telemetry`로 RSMD 연결·PodResources 접근을 확인한다.
+
+## 7. 로컬 검증(NPU 없음)
+
+```bash
+cargo test --workspace                                  # 단위·Mock 통합
+docker compose -f docker-compose.test.yml up -d --wait  # + Valkey 통합
+NOPSY_TEST_VALKEY_URL=redis://127.0.0.1:6390 cargo test --workspace -- --include-ignored
+
+kind create cluster --name nopsy-test --image kindest/node:v1.34.0   # operator ↔ 실제 API 서버
+NOPSY_TEST_KUBE_CONTEXT=kind-nopsy-test cargo test -p nopsy-operator --test kind -- --include-ignored
+
+deploy/smoke/smoke.sh                                   # Mock 서빙 → gateway 컨테이너 → 응답·캐시 적중·401
+kubectl kustomize deploy/k8s/base | kubeconform -strict -ignore-missing-schemas -summary
+```
+
+## 8. 미검증(실장비 필요)
+
+- DRA 모드 NPU Operator 하에서 `ResourceClaimTemplate`(CEL `productName`·`pcieRoot` 제약) 스케줄링, RSMD·Kubelet PodResources(DRA `cdi_devices`) 해석.
+- `vllm-rbln` 서빙 인자·`lmcache-rbln` 환경변수(CPU/RDS)의 실제 동작, `--kv-transfer-config` 형식.
+- Rebel100(CR13) RoCE/RDS 경로, 실제 Cold Compile 시간과 PVC 용량 산정.
+- `ml-onnx` 가드레일·L3 시맨틱 캐시의 실모델 벤치마크.

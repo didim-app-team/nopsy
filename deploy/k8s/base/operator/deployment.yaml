@@ -1,0 +1,28 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nopsy-operator
+  namespace: nopsy-serving
+  labels: {app.kubernetes.io/name: nopsy-operator}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: nopsy-operator}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nopsy-operator}
+    spec:
+      serviceAccountName: nopsy-operator
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: operator
+          image: nopsy-operator:latest
+          imagePullPolicy: IfNotPresent
+          args: [run]
+          env:
+            - {name: RUST_LOG, value: info}
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
