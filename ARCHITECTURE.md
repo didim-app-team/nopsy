@@ -7,7 +7,7 @@
 ## 1. 계약사항 (Invariants)
 
 1. **단일 추론 런타임 및 명시적 `--model-impl` 원칙**: 모든 Rebellions NPU 추론 워크로드(`chat`, `embedding`, `rerank`, `audio_transcription`)는 `vllm-rbln`(`v0.12.1+`)으로만 서빙한다. `vllm-rbln` 레시피가 없는 `optimum-rbln`·PyTorch·Triton 전용 모델(CV, Diffusers, `ColPali`/`ColQwen2`, `BGE-M3` sparse/multi-vector 등)은 Nopsy 범위 밖이다. `vllm-rbln`의 `--model-impl auto`는 upstream과 달리 `transformers`를 우선 선택하므로 서빙 설정에서 `auto`를 금지하고 명시 지정한다 — `ATOM`(`RBLN-CA22`, `RBLN-CA25`)은 `--model-impl transformers`(`optimum`, 단일 프로세스 RSD 분할)만 사용하며, `Rebel100`(`RBLN-CR13`)은 지원 아키텍처에 `--model-impl vllm`(`torch.compile`)을 쓰되 Pooling(`--runner pooling` 임베딩·리랭커)·Whisper(`vllm-rbln[audio]`)·LoRA·`optimum` 전용 모델(`EXAONE-3.5/4.5`, `Qwen2.5/3-VL` 등)에는 `--model-impl transformers`를 사용한다. `SGLang`·`Ollama` 엔진은 별도로 구동하지 않으며 클라이언트 프로토콜 호환성은 `gateway` 계층에서만 제공한다.
-2. **Cold Compile 회피 계약**: 컴파일 캐시 키 계산과 재사용 판정은 `vllm-rbln`(`VLLM_CACHE_ROOT`)에 위임하고 Nopsy는 별도 해시·매니페스트를 두지 않는다. 대신 서빙 Deployment는 선행 Warm-up `Job`이 동일 이미지·동일 서빙 옵션으로 공유 캐시 볼륨(RWX PVC)을 채운 뒤에만 스케일아웃한다(§3.6).
+2. **Cold Compile 회피 계약**: 컴파일 캐시 키 계산과 재사용 판정은 `vllm-rbln`(`VLLM_CACHE_ROOT`)에 위임하고 Nopsy는 별도 해시·매니페스트를 두지 않는다. 대신 `operator`는 서빙 Deployment를 선행 Warm-up `Job`이 동일 이미지·동일 서빙 옵션으로 공유 캐시 볼륨(RWX PVC)을 채운 뒤에만 스케일아웃한다(§3.6, §3.10).
 3. **단일 진입점 및 Zero-Trust 경계**: 외부·내부 클라이언트는 `vllm-rbln` Pod를 직접 호출할 수 없으며 반드시 `gateway`를 경유한다. 유효한 `VirtualKey` 인증, 테넌트별 토큰·동시성 쿼터 승인, 입력 가드레일 통과 없이는 업스트림 추론 요청을 전송하지 않는다.
 4. **스트리밍 안전성 및 PII 비노출 계약**: 입출력 가드레일은 SSE/NDJSON 청크 경계에 걸친 민감 문자열이 부분 유출되지 않도록 UTF-8 문자 경계를 보존하는 DFA Hold-back 버퍼링을 강제한다. Round-trip PII는 요청 단위 임시 키 기반 `HMAC-SHA256` Vault로 가명화하여 업스트림 모델에 원문이 전달되지 않게 하고 응답 스트림에서만 복원하며, **입출력 가드레일에서 PII 가명화 또는 마스킹(`REDACTED`)이 1건이라도 발생한 요청·응답은 모든 캐시 계층을 강제 우회(`BYPASS`)**한다. 감사 로그(`AuditRecord`)에는 프롬프트·응답 원문 및 API 시크릿을 절대 기록하지 않는다.
 5. **테넌트·컨텍스트 격리 및 보수적 캐싱**: L1(`moka`), L2(`Valkey`), L3(`VectorStore`, 구현체 미정)의 모든 캐시 조회·저장은 `(tenant_id, model_alias, system_prompt_hash, tools_schema_hash, guard_policy_version)` 네임스페이스로 엄격히 격리한다. L3 시맨틱 캐시는 텍스트 전용 싱글턴 `chat` 질의에만 허용하고, 텍스트 전용 `embedding`은 L1·L2 Exact 캐시만 허용하며, `rerank`·`audio_transcription` 및 이미지·오디오가 포함된 요청은 캐시하지 않는다(§3.3, §3.9). `chat` 스트림은 정상 종료(`finish_reason == "stop"`)되지 않았거나 크기 상한을 초과하면 캐시에 저장하지 않는다.
@@ -15,6 +15,7 @@
 7. **2단계 라우팅 계약**: 라우팅은 **모델 선택(`ModelRouter`) → 엔드포인트 선택(`EndpointRouter`)** 순서로만 수행한다. `ModelRouter`는 요청 본문을 수정하지 않고 설정된 규칙과 폴백 체인으로 실제 모델을 결정한다. 모델 간 폴백은 클라이언트에 첫 바이트를 보내기 전에만 허용하며 스트리밍 도중에는 전환하지 않는다. 폴백 대상(1순위가 아닌 모델)이 생성한 응답은 캐시에 저장하지 않는다.
 8. **비동기 런타임 논블로킹 규칙**: `gateway`의 `tokio` I/O 워커 스레드에서는 CPU 집약 작업(ONNX 추론, 토크나이징, 대용량 해싱, 이미지 헤더 디코딩)이나 블로킹 호출을 직접 수행하지 않으며 유한 크기(bounded) 전용 실행 풀로 격리한다. 실행 풀 포화 또는 타임아웃 시 스테이지별 명시적 정책(보안 필터 기본값 `fail_closed`)을 따른다.
 9. **태스크·모달리티 경계 및 미디어 비신뢰 원칙**: 모든 등록 모델과 가상 모델은 단일 `task`(`chat` | `embedding` | `rerank` | `audio_transcription`)와 허용 입력 `modalities`(`text`, `image`, `audio`)를 선언하며, 엔드포인트 태스크 불일치나 미허용 모달리티 입력은 업스트림 호출 전에 `400`으로 거절한다. 이미지 입력(`image_url`)은 SSRF 방지를 위해 인라인 `data:` URI와 명시적 허용 호스트(`allowed_image_hosts`)만 통과시키고 사설·메타데이터 IP 대역 연결을 차단한다(§3.9).
+10. **서빙 리소스 단일 소유권 계약**: `vllm-rbln` 서빙 워크로드는 `NopsyModel` CR로만 선언하며, `operator`가 그 하위 리소스(DRA `ResourceClaimTemplate`, Warm-up `Job`, `Deployment`, `Service`, 컴파일 캐시 PVC, 모델 카탈로그 `ConfigMap`)의 유일한 생성·변경 주체다. NPU 제품과 `--model-impl`·장치 수·병렬화 조합이 `vllm-rbln` 제약(§1.1, §3.10)을 어기는 CR은 리소스를 만들기 전에 거절하고 `status`에 사유를 기록한다.
 
 ---
 
@@ -28,7 +29,8 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 | `proto` | `crates/nopsy-proto/` | Rust (`tonic`, `prost`) | 벤더링된 `rbln_services.proto` 스키마 및 gRPC 생성 코드 버전 관리 |
 | `gateway` | `crates/nopsy-gateway/` | Rust (`axum`, `hyper`, `tokio`) | OpenAI·Cohere Rerank·Ollama 호환 인그레스, `VirtualKey` 인증·쿼터·일 단위 사용량 집계·Prometheus 메트릭, 멀티모달 검증 및 2단계 스트리밍 가드레일, 3계층 캐시(L1/L2/L3), 규칙 기반 모델 라우팅·폴백, Prefix-Affinity & 헬스 인식 엔드포인트 라우팅 |
 | `telemetry` | `crates/nopsy-telemetry/` | Rust (`tonic`, OTel) | 노드별 `RSMD` gRPC 및 Kubelet `PodResourcesLister` 수집, Pod별 NPU 상태 스냅샷을 `Valkey`로 발행, Prometheus/OTLP 메트릭 익스포트 |
-| `deploy` | `deploy/k8s/base/` | Kustomize (K8s) | `gateway`·`telemetry`·`Valkey` 매니페스트와 태스크별 `vllm-rbln` 서빙 예시(`--model-impl vllm\|transformers` 명시: LLM·VLM·Pooling·Whisper), 컴파일 캐시 RWX PVC 및 Warm-up `Job`, NPU 리소스 요청. 하부 클러스터·드라이버·NPU Operator는 Rebellions `RCNS`가 제공하며 Nopsy 범위 밖이다. |
+| `operator` | `crates/nopsy-operator/` | Rust (`kube-rs`, `k8s-openapi`) | `NopsyModel` CRD 정의·검증, NPU 제품별 서빙 인자·DRA claim 매핑, Warm-up `Job` → `Deployment` 순서 제어, 모델 카탈로그 `ConfigMap` 생성, (M6) llm-d 기반 P/D 풀 렌더링 |
+| `deploy` | `deploy/k8s/base/` | Kustomize (K8s) | `NopsyModel` CRD·`operator`·`gateway`·`telemetry`·`Valkey` 매니페스트와 태스크별 `NopsyModel` 샘플(LLM·VLM·Pooling·Whisper). 하부 클러스터·드라이버·NPU Operator(DRA)는 Rebellions `RCNS`가 제공하며 Nopsy 범위 밖이다. |
 
 ---
 
@@ -172,6 +174,8 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
   "endpoint_id": "ep-vllm-atom-0",
   "node_name": "npu-worker-01",
   "pod_name": "vllm-atom-0",
+  "model_name": "exaone-3.5-32b",
+  "serving_role": "agg",
   "backend_endpoint": "http://10.42.3.15:8000",
   "npu_product": "RBLN-CA25",
   "model_impl": "optimum",
@@ -202,20 +206,21 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
   - `HEALTHY` (`weight_multiplier = 1.0`): 할당된 모든 디바이스가 `P2`/`P4`/`P14`(Idle), `status`가 `ready` 또는 `busy`, `rbln_npu_health == 0`이며 스냅샷 경과 시간이 `<= 15s`.
   - `DEGRADED` (`weight_multiplier = 0.25`): 할당된 디바이스 중 하나 이상이 `P6`/`P10`(Thermal Throttling)이거나, `vllm_queue_waiting`이 소프트 임계치를 초과하거나, 스냅샷 경과 시간이 `15s < age <= 30s`(Heartbeat 지연).
   - `CIRCUIT_OPEN` (`weight_multiplier = 0.0`): 할당된 디바이스 중 하나라도 `P12`(System Abort/Hang), `status == fault|not_found`, `rbln_npu_health == 1`, `TDR_EVENT`·`CP_EVENT`·`RSD_HARD_RESET` 수신, 또는 스냅샷 경과 시간 `> 30s`/Valkey 키 만료 시 즉시 전환. 이후 연속 6회(`30s`) 정상 스냅샷(`P2`/`P4`/`P14` & `ready|busy` & `rbln_npu_health == 0`) 확인 시 `DEGRADED`를 거쳐 `HEALTHY`로 복귀.
-- **Prefix-Affinity 및 핫스팟 방지 라우팅 규칙**:
+- **Prefix-Affinity(Sub-block 정렬) 및 KV 압박·핫스팟 방지 라우팅 규칙**:
   - KV 프리픽스 캐시가 없는 `embedding`·`rerank`(`--runner pooling`) 및 `audio_transcription` 태스크는 항상 `HEALTHY` 풀 내 **Least-Loaded (`vllm_queue_waiting + local_inflight` 최소)** 엔드포인트로 라우팅한다.
-  - `chat` 태스크에서 `system_prompt`와 `tools` 정규화 바이트 합이 최소 길이(`64` 바이트) 이상이면 `prefix_hash = fnv1a_64(system_prompt || tools_canonical_json)`(이미지 바이트 제외) 기반 Bounded-Load Consistent Hashing으로 라우팅하고, `64` 바이트 미만이면 핫스팟 방지를 위해 **Least-Loaded**로 라우팅한다.
+  - P/D 분리 모델(M6)은 `gateway`가 llm-d `InferencePool` 진입점으로 전달하고, 풀 내부 Pod 선택은 `--kv-events-config` 실시간 sub-block 캐시 이벤트를 구독하는 llm-d EPP에 위임한다(§3.10).
+  - AGG `chat` 태스크는 마지막 `user` 메시지 직전까지의 누적 프리픽스(`system` + `tools` 정규화 JSON + 이전 멀티턴 대화 텍스트; 이미지 바이트 제외)를 모델의 `sub_block_size` 토큰 경계로 내림 절삭(floor)한 구간이 `64` 바이트 이상일 때 `prefix_hash = fnv1a_64(aligned_prefix)` 기반 Bounded-Load Consistent Hashing으로 라우팅한다(`64` 바이트 미만은 **Least-Loaded**). 단 선택된 엔드포인트의 `vllm_kv_cache_usage_pct >= 90.0`이면 KV 퇴거(eviction) 스래싱을 막기 위해 차순위 `HEALTHY` 엔드포인트로 우회한다.
 
 ### 3.6 컴파일 캐시 운영 계약 (`vllm-rbln` 네이티브 캐시)
 
 - **캐시 키·재사용 판정은 `vllm-rbln`이 소유한다.** 키에는 `max_model_len`, `block_size`, `max_num_seqs`, `max_num_batched_tokens`, `kv_cache_dtype`, PP/DP/RSD 디바이스 수(`--rbln-num-devices-per-local-rank`), 멀티모달 비전 인코더 설정(`--additional-config` 내 `optimum_overrides.visual`: `num_devices`, `max_seq_len` 및 `--mm-processor-kwargs`의 `min_pixels`·`max_pixels`), Pooling 설정(`--runner pooling`, `--pooler-config`), 가중치 식별자(HF 커밋), `rebel-compiler` major.minor 버전, NPU 타입 등이 포함된다(`vllm-rbln 0.12.1` 기준, 버전마다 규칙이 바뀔 수 있으므로 Nopsy는 이 계산식을 복제하지 않는다). 저장 위치는 `VLLM_CACHE_ROOT`(`vllm` 구현: `rbln/*.bin`, `transformers` 구현: `compiled_models/<name>/*.rbln`)이다.
 - **공유 볼륨**: 같은 역할의 모든 서빙 Pod는 하나의 `ReadWriteMany` PVC를 `VLLM_CACHE_ROOT`로 마운트한다. PVC는 Helm/Kustomize 삭제 시에도 보존(`resource-policy: keep` 상당)한다.
-- **Warm-up `Job` → 서빙 `Deployment` 순서**: 최초 배포 또는 모델·서빙 옵션·SDK 버전 변경 시, 서빙과 **동일한 이미지·동일한 서빙 옵션**으로 replica 1의 Warm-up `Job`(서버 기동 후 warm-up 완료 시 종료; 캐시는 warm-up 성공 후에만 저장됨)을 먼저 실행하고, 완료 후 Deployment를 목표 replica로 확장한다.
+- **Warm-up `Job` → 서빙 `Deployment` 순서** (`operator`가 수행, §3.10): 최초 배포 또는 모델·서빙 옵션·SDK 버전 변경 시, 서빙과 **동일한 이미지·동일한 서빙 옵션**으로 replica 1의 Warm-up `Job`(서버 기동 후 warm-up 완료 시 종료; 캐시는 warm-up 성공 후에만 저장됨)을 먼저 실행하고, 완료 후 Deployment를 목표 replica로 확장한다.
 - **무효화 규칙**: `rebel-compiler` major.minor 또는 캐시 키 옵션이 바뀌면 재컴파일이 발생하므로 Warm-up `Job`을 다시 실행한다. 캐시 용량 초과(`Disk quota exceeded`)에 대비해 PVC 크기를 모델 크기·PP 정도에 맞춰 사전 산정한다.
 
 ### 3.7 `ModelRouter` 모델 카탈로그·가상 모델·규칙·폴백 계약
 
-- **설정 공급**: `models.yaml`(K8s `ConfigMap`)은 실제 모델 카탈로그(`models`)와 가상 모델(`virtual_models`)을 함께 선언하며 `keys.yaml`과 같은 방식(`notify` + `ArcSwap`)으로 무중단 핫 리로드한다.
+- **설정 공급**: 실제 모델 카탈로그(`models`)는 `operator`가 `NopsyModel` CR로부터 생성하는 `ConfigMap`(`nopsy-model-catalog`, 키 `models.yaml`)이고, 가상 모델(`virtual_models`)은 운영자가 관리하는 `ConfigMap`(`nopsy-routing`, 키 `virtual_models.yaml`)이다. `gateway`는 두 파일을 `keys.yaml`과 같은 방식(`notify` + `ArcSwap`)으로 무중단 핫 리로드하며, 카탈로그에 없는 모델을 가리키는 가상 모델 타깃은 로드 시 거부한다. 아래 예시는 두 파일을 합쳐 보인 것이다.
 - **태스크·모달리티 일치 검사**:
   - 모든 `models`와 `virtual_models`는 `task`(`chat` | `embedding` | `rerank` | `audio_transcription`, 기본 `chat`)를 가지며, `virtual_models`의 모든 `targets`는 동일한 `task`여야 한다(설정 로드 시 검증).
   - 호출된 HTTP 경로의 태스크와 모델 `task`가 다르거나, 요청에 포함된 입력 모달리티(`image`, `audio`)가 대상 모델의 `modalities`(기본 `[text]`)에 없으면 `400`(`code: "unsupported_task_or_modality"`)을 반환한다.
@@ -237,6 +242,7 @@ models:
     modalities: [text]
     model_impl: transformers
     max_model_len: 32768
+    sub_block_size: 512
   - name: qwen3-vl-8b
     task: chat
     modalities: [text, image]
@@ -326,4 +332,70 @@ Rebellions Model Zoo(`rbln-model-zoo v0.12.1`) 및 `vllm-rbln 0.12.1` 정식 레
   2. **크기·해상도 사전 가드 (`mm_limits`)**: 업스트림 `--limit-mm-per-prompt`·`optimum_overrides.visual.max_seq_len`·`max_pixels` 한도를 넘어 엔진 오류가 나는 것을 막기 위해, 전용 실행 풀에서 이미지 개수(`max_images`), 디코딩 바이트(`max_image_bytes`), 이미지 헤더 기준 `width * height <= max_pixels`를 사전 검사하고 초과 시 `400`으로 거절한다.
   3. **이미지 토큰 추정**: 선차감 시 이미지당 `ceil((width * height) / 784)` 토큰(28×28 패치 기준 보수적 근사)을 입력 토큰에 합산하고, 응답의 `usage.prompt_tokens`로 최종 정산한다.
 - **오디오 업로드 상한**: `/v1/audio/transcriptions`의 `multipart/form-data` 본문은 `max_audio_upload_bytes`(기본 `26214400`, 25 MiB) 및 허용 확장자/매직바이트(`wav`, `mp3`, `flac`, `m4a`, `ogg`, `webm`)를 스트리밍 단계에서 검사한다.
-- **비텍스트 유해성 한계 명시**: 텍스트 DFA·ONNX 가드레일은 이미지 픽셀이나 오디오 파형 내부의 시각·음성 유해성을 직접 판독하지 않는다(고위험 테넌트의 시각 안전 검사는 Post-M5에서 `Llama-Guard-4-12B` 보조 판정 연동으로 확장).
+- **비텍스트 유해성 한계 명시**: 텍스트 DFA·ONNX 가드레일은 이미지 픽셀이나 오디오 파형 내부의 시각·음성 유해성을 직접 판독하지 않는다(고위험 테넌트의 시각 안전 검사는 Post-M6에서 `Llama-Guard-4-12B` 보조 판정 연동으로 확장).
+
+### 3.10 `NopsyModel` CRD 및 `operator` 서빙 매핑 계약
+
+- **CRD**: `apiVersion: nopsy.ai/v1alpha1`, `kind: NopsyModel`(Namespaced). 한 CR은 실제 모델 하나(`servedModelName`)를 선언하고, `operator`는 CR마다 하위 리소스를 `ownerReferences`로 묶어 생성한다. 하위 Pod에는 `nopsy.ai/model=<servedModelName>`, `nopsy.ai/role=agg|prefill|decode` 라벨을 붙이고, `telemetry`는 이 라벨로 `NpuEndpointHealthSnapshot.model_name`·`serving_role`을 채운다(§3.5).
+
+```yaml
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata:
+  name: exaone-3-5-32b
+  namespace: nopsy-serving
+spec:
+  servedModelName: exaone-3.5-32b
+  source: { hfId: LGAI-EXAONE/EXAONE-3.5-32B-Instruct, revision: <commit-sha> }
+  task: chat                    # chat | embedding | rerank | audio_transcription
+  modalities: [text]
+  image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+  npu:
+    product: RBLN-CA25          # RBLN-CA22 | RBLN-CA25 | RBLN-CR13
+    devicesPerReplica: 8        # ATOM: 칩 수, Rebel100: 카드 수
+    samePcieRoot: true
+  replicas: 2
+  engine:
+    modelImpl: transformers     # transformers | vllm (auto 금지)
+    maxModelLen: 32768
+    blockSize: 16384
+    maxNumBatchedTokens: 512
+    maxNumSeqs: 4
+    parallelism: { tensor: 1, pipeline: 1, data: 1 }   # Rebel100 + vllm 전용
+    kvCache:
+      dtype: auto               # auto | fp8 (Rebel100 + vllm + blockSize < maxModelLen 전용)
+      prefixCaching: true
+      subBlockSize: 512         # 생략 시 maxNumBatchedTokens; state-space 모델은 prefixMatchUnit 사용
+      gpuMemoryUtilization: 0.8 # RDS 사용 시 Chiplet 0 메모리 여유 확보
+      offload:                  # Rebel100 + vllm 전용 (lmcache-rbln)
+        tier: none              # none | cpu | rds
+        cpuMaxGb: 10
+        rdsMaxChunks: 1000
+        rdsBufferSizeMb: 2048
+    extraArgs: []
+  compileCache: { storageClassName: <rwx-class>, size: 200Gi }
+status:
+  phase: Pending                # Pending | Invalid | WarmingUp | Ready | Degraded
+  readyReplicas: 0
+  observedSpecHash: <sha256>
+  conditions: []
+```
+
+- **NPU 제품별 매핑·검증 규칙** (위반 시 `phase: Invalid`, 하위 리소스 미생성):
+
+| 제품 | 허용 `modelImpl` | 장치 수 인자 | 병렬화 |
+|------|------------------|--------------|--------|
+| `RBLN-CA22`, `RBLN-CA25` (ATOM) | `transformers`만 | `--rbln-num-devices-per-local-rank = devicesPerReplica`(칩 수, User-level RSD) | `parallelism` 지정 불가 |
+| `RBLN-CR13` (Rebel100), `transformers` | `transformers` | `--rbln-num-devices-per-local-rank 1`(카드 내 칩렛 4개는 Internal RSD로 자동 분할) | `devicesPerReplica == 1`만 허용 |
+| `RBLN-CR13` (Rebel100), `vllm` | `vllm` | `--rbln-num-devices-per-local-rank 1` | `tensor × pipeline × data == devicesPerReplica`, `pipeline > 1`과 `data > 1` 동시 금지, `pipeline > 1`이면 `maxNumSeqs >= pipeline` |
+
+  - `task`가 `embedding`·`rerank`이면 `--runner pooling`과 `modelImpl: transformers`를 강제한다. `audio_transcription`은 `vllm-rbln[audio]`가 포함된 이미지를 요구한다.
+  - `RBLN-CR13`은 `modelImpl`을 생략할 수 없다(아키텍처별 지원 경로가 달라 추론하지 않는다). ATOM은 생략 시 `transformers`로 채운다.
+- **KV Cache 블록·Sub-block·양자화·오프로딩 검증 규칙** (위반 시 `phase: Invalid`):
+  1. **블록 크기 및 어텐션 정합성**: `blockSize`는 2의 거듭제곱이어야 하며 ATOM은 `1024..=32768`, `RBLN-CR13`은 `vllm` `512..=16384`·`transformers` `1024..=16384` 범위로 제한한다. `transformers`에서 Flash Attention(`blockSize < maxModelLen`)을 쓸 때는 `maxModelLen % blockSize == 0`을 강제하고, Pooling·Whisper 모델은 별도 지정이 없으면 `blockSize = maxModelLen`(Naive Attention)으로 설정한다.
+  2. **Sub-block 약수 제약**: `prefixCaching: true`일 때 `subBlockSize < blockSize` 및 `blockSize % subBlockSize == 0`이어야 하며, `vllm`은 `subBlockSize <= maxNumBatchedTokens`, `transformers`는 `subBlockSize >= maxNumBatchedTokens && subBlockSize % maxNumBatchedTokens == 0`을 만족해야 한다(State-space 하이브리드 모델용 `prefixMatchUnit`과 `subBlockSize`는 동시 지정 불가).
+  3. **FP8 KV 제약**: `kvCache.dtype: fp8`은 `RBLN-CR13` + `modelImpl: vllm`이면서 `blockSize < maxModelLen`(Naive Attention 제외)일 때만 허용한다(`transformers`는 양자화 KV 미지원).
+  4. **LMCache(`lmcache-rbln`) CPU/RDS 오프로딩**: `offload.tier: cpu | rds`는 `RBLN-CR13` + `modelImpl: vllm`에서만 허용한다(`RBLNLMCacheConnectorV1`). `cpu` 티어는 Pod 메모리 `limits`가 `cpuMaxGb` 여유를 포함하는지 검증한다. `rds`(PCIe P2P NVMe 직결) 티어는 ① `nodeSelector`에 `rebellions.ai/rds.present: "true"` 주입, ② `LMCACHE_LOCAL_CPU=false`·`LMCACHE_STORAGE_PLUGINS=RDSBackend`·`rds_max_chunks`·`rds_buffer_size` 주입, ③ 청크당 NVMe별 Chiplet 0 메모리(`2 MiB`) 및 스테이징 버퍼 여유 확보를 위해 `gpuMemoryUtilization <= 0.85` 강제, ④ `/dev/rblnfs*` 미마운트 시 `vllm-rbln`이 무경고 Ready로 기동되는 사일런트 저하를 막기 위해 **디바이스 존재 확인 `initContainer`(`ls /dev/rblnfs*`)를 자동 주입**한다.
+- **DRA 할당**: CR마다 `ResourceClaimTemplate`(`deviceClassName: npu.rebellions.ai`, `count: devicesPerReplica`, CEL `device.attributes["npu.rebellions.ai"].productName == "<product>"`)을 생성하고, `samePcieRoot: true`이면 `constraints.matchAttribute: resource.kubernetes.io/pcieRoot`를 추가한다. Device Plugin(`rebellions.ai/npu`) 모드는 지원하지 않는다(K8s `v1.34+`, NPU Operator DRA 모드 전제).
+- **조정(Reconcile) 순서**: `observedSpecHash`(= `SHA256(image || source || npu || engine || task)`)가 바뀌면 ① 캐시 PVC 확보(삭제 시 보존) → ② 동일 인자 Warm-up `Job`(replica 1) 실행(`phase: WarmingUp`) → ③ 성공 시 `Deployment`를 `replicas`로 롤아웃 → ④ Ready Pod가 생기면 카탈로그 `ConfigMap`에 `{name, task, modalities, model_impl, max_model_len, sub_block_size, mm_limits}`를 반영(`phase: Ready`). Warm-up 실패 시 기존 `Deployment`를 유지하고 `phase: Degraded`와 사유를 기록한다. 기동 프로브는 Cold Compile 시간을 견디도록 `startupProbe`(`/health`)를 사용한다.
+- **P/D 분리 (M6)**: `spec.disaggregation: { prefill: {replicas, parallelism, maxNumSeqs}, decode: {...} }`는 `RBLN-CR13` + `modelImpl: vllm`에서만 허용한다. `operator`는 Rebellions 레퍼런스 디자인(llm-d `1.0.0` EPP + Gateway API Inference Extension `InferencePool`, `--kv-events-config` sub-block 이벤트 발행, `RblnNixlConnector` pull·`kv_buffer_device: "rbln"`, dranet RoCE NIC claim)을 따라 역할별 `Deployment`와 `InferencePool`을 렌더링하며, `offload.tier != none`일 때 LMCache는 **prefill Deployment에만** `MultiConnector`(`RBLNLMCacheConnectorV1` + `RblnNixlConnector`)로 결합하고 decode는 `RblnNixlConnector` 단독으로 설정한다. `gateway`는 P/D 모델의 `InferencePool` 진입점을 논리 엔드포인트 하나로 취급해 그 안의 Pod 선택은 llm-d에 위임하며, 해당 모델의 prefill 또는 decode Pod가 모두 `CIRCUIT_OPEN`이면 풀 전체를 `CIRCUIT_OPEN`으로 본다.

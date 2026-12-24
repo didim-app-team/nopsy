@@ -18,7 +18,8 @@
 | **M2** | RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 태스크·모달리티 인식 모델 라우팅 | `nopsy-proto`, `nopsy-telemetry`, Valkey 헬스 연동 | 예정 |
 | **M3** | 2단계 스트리밍 가드레일 + 멀티모달 입력·SSRF 보안 가드 | `nopsy-gateway` 가드레일·미디어 검증 모듈 | 예정 |
 | **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 예정 |
-| **M5** | Kubernetes 배포 매니페스트(LLM·VLM·Pooling·Whisper) + 컴파일 캐시 Warm-up + E2E 검증 | `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 예정 |
+| **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 예정 |
+| **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 예정 |
 
 ---
 
@@ -37,9 +38,9 @@
 ### M2. RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 모델 라우팅
 - **Step 2.1**: `crates/nopsy-proto`(`rbln_services.proto` 벤더링 및 SDK 버전 명시)와 `crates/nopsy-telemetry`를 생성하고, `RSMD` gRPC 클라이언트 + Kubelet `PodResourcesLister` 디바이스 매퍼(정적 매핑 폴백 포함) + `vllm` `/metrics` 수집기 + Prometheus/OTLP 익스포터를 구현한다.
   - **Verify**: Mock `RBLNServices` 및 Mock `PodResourcesLister` 소켓 환경에서 다중 NPU 노드의 카드별 장애가 해당 카드를 할당받은 Pod(`endpoint_id`)에만 매핑되는지 검증.
-- **Step 2.2**: `Valkey` 스냅샷 발행(`5s` 주기, `TTL 30s`) 및 `nopsy:events:circuit` Pub/Sub 브로드캐스트를 연결하고, `gateway`에 Staleness 감지(`15s` `DEGRADED`, `30s` `CIRCUIT_OPEN`), 상태 복구 머신, `chat` 전용 Prefix-Affinity(`>= 64B`, 이미지 바이트 제외) 및 `embedding`·`rerank`·`audio_transcription`·짧은 프롬프트용 Least-Loaded 하이브리드 라우터를 구현한다(ARCHITECTURE.md §3.5).
-  - **Verify**: 빈 시스템 프롬프트 및 Pooling/STT 요청의 Least-Loaded 균등 분산 확인, 특정 Pod 소속 NPU의 `P10`·`P12`·`TDR_EVENT` 및 하트비트 단절 주입 시 해당 Pod만 감쇠·차단되고 동일 노드의 정상 Pod는 서빙을 유지하는 시나리오 테스트 통과.
-- **Step 2.3**: `models.yaml`(`models` 카탈로그 + `virtual_models`) 핫 리로드와 `ModelRouter`(태스크·모달리티 일치 검사, `has_images` 등 규칙 매칭, 이미지 토큰 포함 `max_model_len` 필터, `tier`/`weight` 선택, 첫 바이트 전 폴백)를 구현하고 `x-nopsy-resolved-model` 헤더·`AuditRecord.routing` 필드를 채운다(ARCHITECTURE.md §3.7).
+- **Step 2.2**: `Valkey` 스냅샷 발행(`5s` 주기, `TTL 30s`) 및 `nopsy:events:circuit` Pub/Sub 브로드캐스트를 연결하고, `gateway`에 Staleness 감지(`15s` `DEGRADED`, `30s` `CIRCUIT_OPEN`), 상태 복구 머신, AGG `chat` 전용 `sub_block_size` 정렬 누적 멀티턴 Prefix-Affinity(`>= 64B`, 이미지 바이트 제외, `vllm_kv_cache_usage_pct >= 90%` 시 우회) 및 `embedding`·`rerank`·`audio_transcription`·짧은 프롬프트용 Least-Loaded 하이브리드 라우터를 구현한다(ARCHITECTURE.md §3.5).
+  - **Verify**: 멀티턴 대화 시 동일 Pod 친화성 및 KV 포화(`>= 90%`) Pod 우회 확인, 빈 시스템 프롬프트·Pooling/STT 요청의 Least-Loaded 균등 분산 확인, 특정 Pod 소속 NPU의 `P10`·`P12`·`TDR_EVENT` 및 하트비트 단절 주입 시 해당 Pod만 감쇠·차단되고 동일 노드의 정상 Pod는 서빙을 유지하는 시나리오 테스트 통과.
+- **Step 2.3**: 모델 카탈로그(`nopsy-model-catalog`)·가상 모델(`nopsy-routing`) 두 파일의 핫 리로드와 `ModelRouter`(태스크·모달리티 일치 검사, `has_images` 등 규칙 매칭, 이미지 토큰 포함 `max_model_len` 필터, `tier`/`weight` 선택, 첫 바이트 전 폴백)를 구현하고 `x-nopsy-resolved-model` 헤더·`AuditRecord.routing` 필드를 채운다(ARCHITECTURE.md §3.7).
   - **Verify**: 이종 `task` 타깃 혼입 설정 거부 테스트, 미지원 모달리티 `400` 거절 및 `has_images` VLM 자동 라우팅 테스트, 90:10 가중치 분포 통계 테스트, 1순위 모델 `CIRCUIT_OPEN`·`5xx` 주입 시 `tier: 1` 폴백 및 `4xx` 비폴백 확인, 폴백 응답 미캐시 단언 테스트 통과.
 
 ### M3. 2단계 스트리밍 가드레일 + 멀티모달·SSRF 보안 가드
@@ -56,11 +57,19 @@
 - **Step 4.2**: `VectorStore` 후보 벤치마크(§3 항목 2)로 구현체를 확정한 뒤, 텍스트 전용 싱글턴 `chat` 요청에 한해 로컬 INT8 ONNX 임베딩(`ort`) + L3 시맨틱 캐시(`expires_at_unix_ms > now` 필터 및 Valkey 만료 시 비동기 stale 엔트리 정리 포함)를 연결한다.
   - **Verify**: 텍스트 싱글턴 동치 질의 `HIT_L3`, 멀티턴 대화·`embedding` 태스크 자동 L3 `BYPASS`(L1/L2만 허용), 만료된 Valkey 본문 참조 시 안전한 Miss 폴백 및 stale 엔트리 정리 통합 테스트 통과.
 
-### M5. Kubernetes 배포 매니페스트 + 컴파일 캐시 Warm-up
-- **Step 5.1**: `deploy/k8s/base/`에 `gateway`(Deployment)·`telemetry`(DaemonSet)·`Valkey`, 태스크별 `vllm-rbln` 서빙 예시(`--model-impl` 명시, `auto` 미사용 — `Rebel100` `vllm` LLM, `ATOM`/`Rebel100` `transformers` LLM·VLM[`optimum_overrides.visual`]·Pooling[`--runner pooling` 임베딩·리랭커]·Whisper[`vllm-rbln[audio]`]), 컴파일 캐시 RWX PVC와 Warm-up `Job`(→ 서빙 Deployment 확장 순서, ARCHITECTURE.md §3.6)을 Kustomize로 작성하고 `deploy/SETUP.md` 런북을 작성한다. 하부 클러스터는 `RCNS`가 설치한 NPU Operator 환경을 전제한다.
-  - **Verify**: `kustomize build` 렌더링 및 스키마 검증(`kubeconform`) 통과, 모든 서빙 매니페스트의 `--model-impl` 명시(`auto` 부재) 및 Warm-up `Job`과의 이미지·서빙 옵션 일치 검사 통과.
-- **Step 5.2**: `.github/workflows/ci.yml`에 Kustomize 검증 잡과 컨테이너 E2E 스모크(Mock 서빙 → `gateway` → 응답) 잡을 추가한다.
-  - **Verify**: 전체 워크스페이스 테스트, Kustomize 검증, E2E 스모크 통과.
+### M5. `NopsyModel` CRD + `operator` + Kubernetes 배포
+- **Step 5.1**: `crates/nopsy-operator`와 `DESIGN.md`를 만들고 `NopsyModel` CRD 타입(`kube::CustomResource`)과 **순수 함수 렌더러**(`NopsyModel` → `ResourceClaimTemplate`·Warm-up `Job`·`Deployment`·`Service`·PVC·카탈로그 항목, KV 블록·`subBlockSize` 약수·`fp8` 제약 검증 및 `lmcache-rbln` CPU/RDS[`rebellions.ai/rds.present` 셀렉터, `gpuMemoryUtilization <= 0.85`, `/dev/rblnfs*` 확인 `initContainer`] 매핑 포함)를 구현한다(ARCHITECTURE.md §3.10).
+  - **Verify**: 제품(`CA22`·`CA25`·`CR13`) × `modelImpl` × `task` × `kvCache` 조합 테이블 테스트(허용 조합의 인자·CEL 셀렉터·`pcieRoot`·LMCache/RDS `initContainer` 골든 파일 일치, 비거듭제곱 `blockSize`·`subBlockSize` 약수 위반·`transformers` `fp8`/LMCache·RDS `gpuMemoryUtilization > 0.85`·ATOM `vllm`·CR13 다중 카드 `transformers`·`pipeline`+`data` 동시 지정 거절), Warm-up `Job`과 `Deployment`의 이미지·인자 동일성 단언 통과.
+- **Step 5.2**: `kube-rs` 컨트롤러로 조정 루프(`observedSpecHash` 변경 감지 → PVC → Warm-up `Job` → `Deployment` 롤아웃 → 카탈로그 `ConfigMap` 갱신, `status.phase`·`conditions` 기록)를 구현한다.
+  - **Verify**: Mock API 서버(`tower-test`) 단위 테스트로 단계 순서·Warm-up 실패 시 기존 `Deployment` 유지(`Degraded`)·CR 삭제 시 PVC 보존 확인, `kind` 클러스터 통합 테스트(DRA 없이 Mock 서빙 이미지)에서 CR 적용 → `Ready` → `gateway` 카탈로그 반영 확인.
+- **Step 5.3**: `deploy/k8s/base/`에 CRD·`operator`·`gateway`·`telemetry`(DaemonSet)·`Valkey` 매니페스트와 태스크별 `NopsyModel` 샘플(ATOM `transformers` LLM·VLM, CR13 `vllm` LLM, Pooling 임베딩·리랭커, Whisper)을 Kustomize로 작성하고 `deploy/SETUP.md` 런북(RCNS NPU Operator DRA 모드 전제)을 작성한다. `.github/workflows/ci.yml`에 Kustomize 검증과 컨테이너 E2E 스모크(Mock 서빙 → `gateway` → 응답) 잡을 추가한다.
+  - **Verify**: `kustomize build` 및 `kubeconform` 통과, 모든 샘플 CR이 `operator` 검증 통과, 전체 워크스페이스 테스트와 E2E 스모크 통과.
+
+### M6. Rebel100 P/D 분리 서빙 (llm-d 위임)
+- **Step 6.1**: `NopsyModel.spec.disaggregation` 렌더링을 추가한다 — 역할별 `Deployment`(`--kv-events-config` sub-block 이벤트, `kv_role`·`RblnNixlConnector` pull·`kv_buffer_device: "rbln"`, LMCache 병행 시 prefill 전용 `MultiConnector` 및 decode NIXL 단독 분리), dranet RoCE NIC claim, llm-d EPP·`InferencePool`·routing sidecar(Rebellions `coding-assistant-stack` 0.12.1 구성 기준)(ARCHITECTURE.md §3.10).
+  - **Verify**: ATOM·`transformers` P/D 지정 거절, prefill `maxNumSeqs >= pipeline`·prefill 전용 LMCache 결합·두 역할 동일 모델·dtype·`speculative-config` 일치 검증, 렌더링 골든 파일 테스트 통과.
+- **Step 6.2**: `gateway`가 P/D 모델의 `InferencePool` 진입점을 논리 엔드포인트로 라우팅하고, `telemetry`의 `serving_role`별 상태로 풀 단위 서킷 판정을 수행한다.
+  - **Verify**: prefill 또는 decode Pod 전체 `CIRCUIT_OPEN` 주입 시 풀 `CIRCUIT_OPEN` 및 `tier` 폴백, 일부만 장애 시 풀 유지 시나리오 테스트 통과. 실제 RoCE 구성 Rebel100 2노드 1P1D 스모크(수동).
 
 ---
 
@@ -75,10 +84,12 @@
    - 난이도·의도 분류기(ONNX 또는 경량 LLM, `RouteLLM`·`plano` preference routing 방식)를 `ModelRouter` 구현체로 추가할지 여부. 착수 전 평가 데이터셋, 품질 회귀 측정 방법, 가드레일과 합산한 지연 예산을 먼저 정한다.
 4. **OpenAI `/v1/responses` 상태형 API 지원 (Post-M5)**:
    - 대화 상태 저장소 설계가 수반되는 `/v1/responses` 엔드포인트 지원 여부.
-5. **분리 서빙(Disaggregated P/D·Encoder), 고급 KV 가속 및 시각 안전 모델 연동 (Post-M5)**:
-   - `nixl-rbln` 기반 Disaggregated Prefill/Decode 라우팅(Rebel100 `vllm` 경로), `Qwen3-VL` Disaggregated Encoder(NIXL, 현재 Beta → 정식화 시 도입), `lmcache-rbln`(RDS NVMe 오프로딩) 오케스트레이션, 고위험 테넌트용 `Llama-Guard-4-12B` 멀티모달 안전 판정 연동.
+5. **Disaggregated Encoder, Speculative Decoding 및 시각 안전 모델 연동 (Post-M6)**:
+   - `Qwen3-VL` Disaggregated Encoder(NIXL, 현재 Beta → 정식화 시 도입), EAGLE-3·suffix 등 speculative decoding 프로파일, 재컴파일 없는 `kvcache_num_blocks` 사후 조정 CLI 연동, 고위험 테넌트용 `Llama-Guard-4-12B` 멀티모달 안전 판정 연동.
 6. **하이브리드 클라우드 폴백 및 전성비 벤치마크 (Post-M5)**:
    - 온프레미스 NPU 포화 시 외부 LLM Spillover 정책, `RSMD` 전력 연동 `tok/s/W` 회귀 벤치마크 도구.
 7. **Admin UI·API 별도 계획 (Post-M5, 착수 전 별도 문서화)**:
    - 사용량 조회(`nopsy:usage:*` 읽기 전용 API, 테넌트·키·모델·기간별), 키·예산 현황, NPU 상태 대시보드, `admin` 인증 모델.
    - NPU 사용량의 테넌트별 비용·전력 귀속(`RSMD` 전력 연동)도 이 계획에서 함께 다룬다. 당분간은 Grafana(`/metrics`)와 `AuditRecord` 외부 수집으로 대체한다.
+8. **`NopsyModel` 자동 확장 (Post-M6)**:
+   - `vllm_queue_waiting` 등 `telemetry` 지표 기반 replica 자동 조정과 Cold Compile 시간을 고려한 확장 정책.
