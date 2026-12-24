@@ -1,5 +1,6 @@
 //! Prometheus 메트릭 (ARCHITECTURE.md §3.8). `key_id`·`request_id`는 라벨로 쓰지 않는다.
 
+use crate::audit::{AuditCtx, Finish};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -129,7 +130,10 @@ pub struct Obs {
     pub cache_status: &'static str,
     start: Instant,
     ttft_seen: bool,
+    ttft_ms: Option<u64>,
     inflight: bool,
+    /// 감사 로그 초안. 요청 종료(정상·거절·끊김) 시 한 번 기록된다.
+    pub audit: Option<AuditCtx>,
 }
 
 impl Obs {
@@ -144,7 +148,9 @@ impl Obs {
             cache_status: "MISS",
             start: Instant::now(),
             ttft_seen: false,
+            ttft_ms: None,
             inflight: false,
+            audit: None,
         }
     }
 
@@ -161,6 +167,7 @@ impl Obs {
     pub fn first_chunk(&mut self) {
         if !self.ttft_seen {
             self.ttft_seen = true;
+            self.ttft_ms = Some(self.start.elapsed().as_millis() as u64);
             self.metrics
                 .ttft
                 .with_label_values(&[self.model.as_str()])
@@ -179,7 +186,7 @@ impl Obs {
         self.record(status, usage.filter(|_| !cache_hit), cache);
     }
 
-    fn record(self, status: u16, usage: Option<Usage>, cache_status: &str) {
+    fn record(mut self, status: u16, usage: Option<Usage>, cache_status: &str) {
         let m = &self.metrics;
         let model = self.model.as_str();
         m.requests
@@ -205,6 +212,17 @@ impl Obs {
         }
         if self.inflight {
             m.inflight.with_label_values(&[self.tenant_id.as_str()]).dec();
+        }
+        if let Some(a) = self.audit.take() {
+            a.emit(Finish {
+                tenant_id: &self.tenant_id,
+                protocol: self.protocol,
+                task: self.task,
+                cache_status,
+                ttft_ms: self.ttft_ms,
+                total_latency_ms: self.start.elapsed().as_millis() as u64,
+                usage,
+            });
         }
     }
 }

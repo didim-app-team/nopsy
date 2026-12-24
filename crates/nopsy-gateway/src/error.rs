@@ -28,6 +28,9 @@ impl ApiError {
     pub fn forbidden(msg: String) -> Self {
         Self::new(StatusCode::FORBIDDEN, "permission_error", "model_not_allowed", msg)
     }
+    pub fn forbidden_code(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "permission_error", code, msg)
+    }
     pub fn bad_request(code: &'static str, msg: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request_error", code, msg)
     }

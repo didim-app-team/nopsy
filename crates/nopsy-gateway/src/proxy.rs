@@ -5,10 +5,13 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
 use futures::{Stream, StreamExt, TryStreamExt};
-use nopsy_common::{GuardrailAction, Usage};
+use nopsy_common::{GuardrailAction, OutputGuard, Usage};
 use serde_json::Value;
 
+use crate::audit::SharedAction;
 use crate::error::ApiError;
+use crate::guardrail::{self, sse};
+use crate::metrics::Metrics;
 use crate::quota::Settlement;
 
 /// 응답에 부착할 `x-nopsy-*` 메타데이터 (ARCHITECTURE.md §3.1).
@@ -18,6 +21,18 @@ pub struct Meta {
     pub pool: String,
     pub guardrail: GuardrailAction,
     pub cache_status: &'static str,
+}
+
+/// 출력 가드레일 적용에 필요한 요청 단위 컨텍스트.
+#[derive(Clone)]
+pub struct OutputCtx {
+    pub guard: Arc<dyn OutputGuard>,
+    pub metrics: Arc<Metrics>,
+    pub action: SharedAction,
+}
+
+pub fn blocked_error() -> ApiError {
+    ApiError::bad_request(sse::ERROR_CODE, "response blocked by guardrail")
 }
 
 pub fn upstream_error(e: reqwest::Error) -> ApiError {
@@ -130,12 +145,11 @@ fn is_sse(resp: &reqwest::Response) -> bool {
         .is_some_and(|v| v.starts_with("text/event-stream"))
 }
 
-fn head(resp: &reqwest::Response, meta: &Meta) -> axum::http::response::Parts {
+fn head(status: u16, content_type: Option<HeaderValue>, meta: &Meta) -> axum::http::response::Parts {
     let mut out = Response::new(());
-    *out.status_mut() = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    if let Some(ct) = resp.headers().get(header::CONTENT_TYPE) {
-        out.headers_mut()
-            .insert(header::CONTENT_TYPE, HeaderValue::from_bytes(ct.as_bytes()).unwrap());
+    *out.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    if let Some(ct) = content_type {
+        out.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
     apply_meta(out.headers_mut(), meta);
     out.into_parts().0
@@ -143,30 +157,67 @@ fn head(resp: &reqwest::Response, meta: &Meta) -> axum::http::response::Parts {
 
 /// 업스트림 응답을 중계하고 정산을 확정한다.
 /// - 업스트림 오류(비 2xx): 토큰 0으로 정산(선차감 환불).
-/// - SSE: 가공 없이 스트리밍하며 `usage`를 수집, 종료 시 정산.
-/// - 그 외: 본문을 읽어 `usage`로 정산 후 반환.
+/// - SSE: 스트리밍하며 `usage`를 수집, 종료 시 정산. 출력 가드가 있으면 Hold-back 필터를 거친다(헤더는 입력 판정만 반영).
+/// - 그 외: 본문을 읽어 `usage`로 정산, 출력 가드를 적용한 뒤 헤더(`x-nopsy-guardrail-action`)에 입력·출력 판정을 합쳐 반환.
 pub async fn relay_settled(
     resp: reqwest::Response,
-    meta: Meta,
+    mut meta: Meta,
     mut st: Settlement,
     estimated: u64,
+    out: Option<OutputCtx>,
 ) -> Result<Response, ApiError> {
-    let parts = head(&resp, &meta);
-    st.observe(resp.status().as_u16(), meta.cache_status);
-    if !resp.status().is_success() {
+    let status = resp.status();
+    let ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| HeaderValue::from_bytes(v.as_bytes()).ok());
+    st.observe(status.as_u16(), meta.cache_status);
+    if !status.is_success() {
         let bytes = resp.bytes().await.map_err(upstream_error)?;
         st.usage = Some(Usage::default());
         st.finish().await;
-        return Ok(Response::from_parts(parts, Body::from(bytes)));
+        return Ok(Response::from_parts(
+            head(status.as_u16(), ct, &meta),
+            Body::from(bytes),
+        ));
     }
     if is_sse(&resp) {
-        let body = Body::from_stream(tap(resp.bytes_stream(), st, estimated));
+        let parts = head(status.as_u16(), ct, &meta);
+        let body = match out {
+            Some(o) => {
+                let guarded = sse::guard_stream(resp.bytes_stream(), o.guard, move |a| {
+                    o.metrics.guardrail_action("output", a.as_str());
+                    o.action.merge(a);
+                });
+                Body::from_stream(tap(guarded, st, estimated))
+            }
+            None => Body::from_stream(tap(resp.bytes_stream(), st, estimated)),
+        };
         return Ok(Response::from_parts(parts, body));
     }
-    let bytes = resp.bytes().await.map_err(upstream_error)?;
+    let mut bytes = resp.bytes().await.map_err(upstream_error)?;
     st.usage = Some(usage_from_body(&bytes, estimated));
+    if let Some(o) = out
+        && let Ok(mut v) = serde_json::from_slice::<Value>(&bytes)
+    {
+        let action = guardrail::guard_json(o.guard.as_ref(), &mut v);
+        o.metrics.guardrail_action("output", action.as_str());
+        o.action.merge(action);
+        meta.guardrail = meta.guardrail.merge(action);
+        if action == GuardrailAction::Blocked {
+            st.finish().await;
+            let mut r = axum::response::IntoResponse::into_response(blocked_error());
+            apply_meta(r.headers_mut(), &meta);
+            return Ok(r);
+        }
+        // 복원(Allow)도 본문을 바꾸므로 가드가 있으면 항상 다시 직렬화한다.
+        bytes = Bytes::from(serde_json::to_vec(&v).unwrap_or_default());
+    }
     st.finish().await;
-    Ok(Response::from_parts(parts, Body::from(bytes)))
+    Ok(Response::from_parts(
+        head(status.as_u16(), ct, &meta),
+        Body::from(bytes),
+    ))
 }
 
 #[cfg(test)]

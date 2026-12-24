@@ -82,7 +82,7 @@ async fn audio_transcription_forwards_multipart() {
     let boundary = "XBOUNDARY";
     let body = format!(
         "--{b}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper\r\n\
-         --{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFFDATA\r\n\
+         --{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF0000WAVE\r\n\
          --{b}--\r\n",
         b = boundary
     );
@@ -101,7 +101,7 @@ async fn audio_transcription_forwards_multipart() {
     assert_eq!(r.json()["text"], "hello");
     let got = mock.received.lock().unwrap()[0].1.clone();
     assert_eq!(got["model"], "whisper");
-    assert_eq!(got["file"], 8);
+    assert_eq!(got["file"], 12);
 }
 
 #[tokio::test]
@@ -146,7 +146,7 @@ async fn image_requires_image_modality() {
     let body = |model: &str| {
         json!({"model": model, "messages": [{"role":"user","content":[
             {"type":"text","text":"x"},
-            {"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]})
+            {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="}}]}]})
     };
     let r = send(&app, post_json("/v1/chat/completions", Some(TOKEN), body("exaone"))).await;
     assert_eq!(r.status, StatusCode::BAD_REQUEST);

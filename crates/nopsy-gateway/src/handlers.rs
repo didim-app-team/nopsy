@@ -10,12 +10,14 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
 use nopsy_common::{
-    CanonicalRequest, GuardrailAction, InflightGuard, Modality, ModelSpec, Picked, Protocol, RoutingInfo, Task, Usage,
-    VirtualKey, detect_modalities,
+    CanonicalRequest, GuardrailAction, InflightGuard, Modality, ModelSpec, OutputGuard, Picked, Protocol, RoutingInfo,
+    Task, Usage, VirtualKey, detect_modalities,
 };
 use serde_json::{Map, Value, json};
 
+use crate::audit::{AuditCtx, SharedAction};
 use crate::error::ApiError;
+use crate::guardrail;
 use crate::metrics::Obs;
 use crate::ollama::{self, Flavor, SseToNdjson};
 use crate::proxy::{self, Meta};
@@ -49,6 +51,10 @@ struct Routed {
     path: String,
     url: String,
     guardrail: GuardrailAction,
+    /// 입력 검사에서 만든 출력 가드(Vault 보유). 응답 중계가 소비한다.
+    output_guard: Option<Arc<dyn OutputGuard>>,
+    /// 출력 검사 판정(감사 로그용 공유 핸들).
+    output_action: SharedAction,
     upstream_body: Value,
     estimated_tokens: u64,
     /// 로컬 in-flight 가드. 승인되면 `Settlement`로 이동한다.
@@ -92,6 +98,15 @@ impl Routed {
 
 /// 후보를 순서대로 훑어 엔드포인트를 가진 첫 모델을 고른다. 이미 선택된 모델(`from`)이 있으면 폴백으로 보고
 /// 전환마다 `nopsy_model_fallbacks_total`을 올린다. 반환값의 `u32`는 건너뛴 후보 수(폴백 횟수)다.
+fn out_ctx(state: &AppState, r: &mut Routed) -> Option<proxy::OutputCtx> {
+    let guard = r.output_guard.take()?;
+    Some(proxy::OutputCtx {
+        guard,
+        metrics: state.metrics.clone(),
+        action: r.output_action.clone(),
+    })
+}
+
 fn select_endpoint(
     state: &AppState,
     req: &CanonicalRequest,
@@ -136,6 +151,9 @@ async fn dispatch(
                 r.routing.fallback_attempts += hops;
                 r.apply(&spec, picked);
                 st.set_model(&spec.name);
+                if let Some(a) = st.obs.as_mut().and_then(|o| o.audit.as_mut()) {
+                    a.routing = r.routing.clone();
+                }
                 continue;
             }
         }
@@ -214,7 +232,7 @@ async fn prepare(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
 
-    let estimated_tokens = state.estimator.estimate_input_tokens(&req);
+    let mut estimated_tokens = state.estimator.estimate_input_tokens(&req);
     let resolution = state.models.resolve(&req, estimated_tokens)?;
     let mut pending: VecDeque<ModelSpec> = resolution.candidates.into();
     if let Some(o) = obs.as_mut()
@@ -222,8 +240,41 @@ async fn prepare(
     {
         o.model = first.name.clone();
     }
-    let guardrail = state.guardrail.check_input(&mut req).await;
+    if req.input_modalities.contains(&Modality::Image) {
+        // 라우팅 검증 뒤·가드레일 앞: 이미지 한도/SSRF 검사 후 원격 URL을 `data:`로 인라인한다.
+        let limits = pending
+            .front()
+            .and_then(|m| m.mm_limits)
+            .unwrap_or(crate::media::DEFAULT_LIMITS);
+        let infos = crate::media::validate_images(&state.media, &limits, &mut req.body).await?;
+        // 고정 보수 추정(이미지당 IMAGE_TOKENS)을 헤더 해상도 기반 값으로 정밀화한다.
+        let precise: u64 = infos.iter().map(|i| i.tokens()).sum();
+        estimated_tokens =
+            estimated_tokens.saturating_sub(infos.len() as u64 * crate::estimator::IMAGE_TOKENS) + precise;
+    }
+    let verdict = state.guardrail.check_input(&mut req).await;
+    let guardrail = verdict.action;
     state.metrics.guardrail_action("input", guardrail.as_str());
+    let output_action = SharedAction::default();
+    if state.audit.enabled()
+        && let Some(o) = obs.as_mut()
+    {
+        o.audit = Some(AuditCtx {
+            sink: state.audit.clone(),
+            request_id: req.request_id.clone(),
+            key_id: key.key_id.clone(),
+            model_alias: req.model.clone(),
+            input_action: guardrail,
+            output_action: output_action.clone(),
+            triggered: verdict.triggered.iter().map(|s| s.to_string()).collect(),
+            ml_score: verdict.ml_score,
+            scan_latency_us: verdict.scan_latency_us,
+            routing: RoutingInfo {
+                requested_model: req.model.clone(),
+                ..RoutingInfo::default()
+            },
+        });
+    }
     if guardrail == GuardrailAction::Blocked {
         return Err(ApiError::bad_request(
             "input_policy_violation",
@@ -247,6 +298,10 @@ async fn prepare(
         path: path.to_string(),
         url: String::new(),
         guardrail,
+        output_action,
+        output_guard: verdict
+            .output
+            .filter(|_| matches!(task, Task::Chat | Task::AudioTranscription)),
         upstream_body,
         estimated_tokens,
         inflight: None,
@@ -260,6 +315,9 @@ async fn prepare(
         req,
     };
     routed.apply(&spec, picked);
+    if let Some(a) = obs.as_mut().and_then(|o| o.audit.as_mut()) {
+        a.routing = routed.routing.clone();
+    }
     Ok(routed)
 }
 
@@ -317,7 +375,7 @@ async fn json_endpoint(
         })
         .await?;
         let meta = r.meta("MISS");
-        proxy::relay_settled(resp, meta, st, r.estimated_tokens).await
+        proxy::relay_settled(resp, meta, st, r.estimated_tokens, out_ctx(&state, &mut r)).await
     }
     .await;
     res.map_err(|e| rejected(&mut obs, e))
@@ -352,6 +410,15 @@ pub async fn audio_transcriptions(
             parts.push((name, filename, ctype, data));
         }
         let audio_bytes: u64 = parts.iter().filter(|p| p.1.is_some()).map(|p| p.3.len() as u64).sum();
+        if audio_bytes > state.max_audio_upload_bytes as u64 {
+            return Err(ApiError::bad_request(
+                "audio_too_large",
+                format!("audio exceeds {} bytes", state.max_audio_upload_bytes),
+            ));
+        }
+        for (_, filename, _, data) in parts.iter().filter(|p| p.1.is_some()) {
+            crate::media::audio::validate_audio(filename.as_deref().unwrap_or_default(), &data[..data.len().min(16)])?;
+        }
         // 가드레일·라우팅에는 파일 바이트를 제외한 텍스트 필드만 전달한다.
         let text_fields: Map<String, Value> = parts
             .iter()
@@ -393,7 +460,7 @@ pub async fn audio_transcriptions(
         })
         .await?;
         let meta = r.meta("BYPASS");
-        proxy::relay_settled(resp, meta, st, r.estimated_tokens).await
+        proxy::relay_settled(resp, meta, st, r.estimated_tokens, out_ctx(&state, &mut r)).await
     }
     .await;
     res.map_err(|e| rejected(&mut obs, e))
@@ -401,16 +468,30 @@ pub async fn audio_transcriptions(
 
 pub async fn models(State(s): State<AppState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let key = authenticate(&s, &headers)?;
-    let data: Vec<Value> = s
-        .models
-        .catalog()
-        .into_iter()
+    let catalog = s.models.catalog();
+    let mut data: Vec<Value> = catalog
+        .iter()
         .filter(|m| key.allows_model(&m.name))
         .map(|m| {
             json!({"id": m.name, "object": "model", "owned_by": "nopsy",
                    "x_nopsy_task": m.task.as_str(), "x_nopsy_modalities": m.modalities})
         })
         .collect();
+    for v in s.models.virtual_models().iter().filter(|v| key.allows_model(&v.name)) {
+        // 가상 모델이 받을 수 있는 입력은 타깃 모델들이 지원하는 모달리티의 합집합이다.
+        let mut modalities: BTreeSet<Modality> = BTreeSet::from([Modality::Text]);
+        for t in v
+            .default_targets
+            .iter()
+            .chain(v.rules.iter().flat_map(|r| r.targets.iter()))
+        {
+            if let Some(m) = catalog.iter().find(|m| m.name == t.model) {
+                modalities.extend(m.modalities.iter().copied());
+            }
+        }
+        data.push(json!({"id": v.name, "object": "model", "owned_by": "nopsy",
+                         "x_nopsy_task": v.task.as_str(), "x_nopsy_modalities": modalities, "x_nopsy_virtual": true}));
+    }
     Ok(Json(json!({"object": "list", "data": data})).into_response())
 }
 
@@ -479,7 +560,8 @@ async fn ollama_generation(
         })
         .await?;
         let requested = r.req.model.clone();
-        let meta = r.meta("MISS");
+        let out_ctx = out_ctx(&state, &mut r);
+        let mut meta = r.meta("MISS");
         st.observe(resp.status().as_u16(), meta.cache_status);
         if !resp.status().is_success() {
             st.usage = Some(Usage::default());
@@ -489,7 +571,15 @@ async fn ollama_generation(
         let mut out = if stream {
             let conv = Arc::new(Mutex::new(SseToNdjson::new(flavor, &requested)));
             let tail = conv.clone();
-            let body = proxy::tap(resp.bytes_stream(), st, r.estimated_tokens)
+            let upstream = match out_ctx {
+                Some(o) => guardrail::sse::guard_stream(resp.bytes_stream(), o.guard, move |a| {
+                    o.metrics.guardrail_action("output", a.as_str());
+                    o.action.merge(a);
+                })
+                .boxed(),
+                None => resp.bytes_stream().boxed(),
+            };
+            let body = proxy::tap(upstream, st, r.estimated_tokens)
                 .map_ok(move |b| conv.lock().unwrap().feed(&b))
                 .chain(futures::stream::once(async move { Ok(tail.lock().unwrap().finish()) }))
                 .map_ok(|lines| futures::stream::iter(lines.into_iter().map(Ok::<_, reqwest::Error>)))
@@ -501,8 +591,18 @@ async fn ollama_generation(
         } else {
             let bytes = resp.bytes().await.map_err(proxy::upstream_error)?;
             st.usage = Some(proxy::usage_from_body(&bytes, r.estimated_tokens));
+            let mut v: Value = parse_json(&bytes)?;
+            if let Some(o) = out_ctx {
+                let action = guardrail::guard_json(o.guard.as_ref(), &mut v);
+                o.metrics.guardrail_action("output", action.as_str());
+                o.action.merge(action);
+                if action == GuardrailAction::Blocked {
+                    st.finish().await;
+                    return Err(proxy::blocked_error());
+                }
+                meta.guardrail = meta.guardrail.merge(action);
+            }
             st.finish().await;
-            let v: Value = parse_json(&bytes)?;
             Json(ollama::chat_response_to_ollama(flavor, &requested, &v)).into_response()
         };
         proxy::apply_meta(out.headers_mut(), &meta);

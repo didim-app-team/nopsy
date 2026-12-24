@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use nopsy_common::AllowAllGuardrail;
 use nopsy_gateway::catalog::CatalogRouter;
 use nopsy_gateway::config::{GatewayConfig, load_keys};
 use nopsy_gateway::endpoints::StaticEndpointRouter;
@@ -56,7 +55,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map(|p| watch_file(p, reload_catalog))
         .transpose()?;
-    let mut state = AppState::new(keys.clone(), catalog, endpoints, Arc::new(AllowAllGuardrail));
+    let mut guardrail = nopsy_gateway::guardrail::Guardrail::new();
+    if let Some(ml) = &cfg.guardrail_ml {
+        guardrail = guardrail.with_ml(nopsy_gateway::guardrail::ml_from_settings(ml)?);
+        tracing::info!(
+            timeout_ms = ml.timeout_ms,
+            fail_closed = ml.fail_closed,
+            "ML injection classifier enabled"
+        );
+    }
+    let mut state = AppState::new(keys.clone(), catalog, endpoints, Arc::new(guardrail));
+    state = state.with_media(nopsy_gateway::media::MediaPolicy::with_hosts(
+        cfg.allowed_image_hosts.clone(),
+    ));
+    if let Some(p) = &cfg.audit_log {
+        state = state.with_audit(nopsy_gateway::audit::sink_from_path(p)?);
+    }
     let (k, p) = (keys.clone(), keys_path.clone());
     tokio::spawn(async move {
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).expect("SIGHUP handler");

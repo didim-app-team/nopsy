@@ -20,7 +20,10 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 | `health_router` | `HealthAwareEndpointRouter` — 스냅샷 기반 후보 선택(Prefix-Affinity/Least-Loaded, KV ≥90% 우회). 로컬 in-flight는 `Picked.guard`가 `Settlement`에 실려 요청 종료 시 해제 |
 | `error` | `ApiError` → OpenAI 형식 오류 JSON(`error.type/code/message`) |
 | `handlers` | 5개 경로 핸들러. 인증 → 파싱 → `ModelRouter` → 태스크·모달리티 검사 → 가드레일 → 엔드포인트 선택 → 프록시 |
-| `proxy` | 업스트림 호출·SSE 패스스루, 응답 헤더(`x-nopsy-*`) 부착 |
+| `proxy` | 업스트림 호출·SSE 중계, 응답 헤더(`x-nopsy-*`) 부착. 출력 가드(`OutputCtx`)가 있으면 비스트리밍은 본문 검사 후 헤더 확정, SSE는 `guard_stream` → `tap` 순으로 감싼다 |
+| `audit` | `AuditRecord`(ID·열거형·수치·스캐너 이름만, 원문·시크릿·이미지 없음)와 `AuditSink`(`WriterAudit` NDJSON stdout/파일, `MemoryAudit`). `AuditCtx`는 `prepare`에서 `Obs`에 붙고 요청 종료(정상·거절·끊김) 시 `Obs::record`가 한 번 기록한다. 출력 판정은 `SharedAction`(최댓값 병합)으로 응답 경로에서 전달 |
+| `media` | M3.3 미디어 검증(아래 §미디어). `header`(PNG/JPEG/WebP 해상도) · `ssrf`(차단 대역·`HttpsFetcher`) · `audio`(확장자+매직바이트) · `validate_images` |
+| `guardrail` | M3.1 가드레일(아래 §가드레일). `patterns`(패턴 표·검증기) · `scanner`(후보 탐색 + DFA liveness) · `filter`(`ScanFilter`, Hold-back) · `vault` · `fields`(검사 대상 필드 방문자) · `sse`(`SseGuard`/`guard_stream`) · `Guardrail`(엔진) |
 
 ## 요청 흐름과 결정
 
@@ -31,12 +34,35 @@ OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마�
 5. **쿼터**: 라우팅 검증을 통과한 요청만 `acquire`한다(잘못된 요청이 쿼터를 소모하지 않음). Lua는 일 예산 → inflight(만료 리스 수거 후 `ZCARD`) → RPM → TPM 순으로 **검사만 먼저** 하고 모두 통과했을 때만 증가시킨다(부분 증가 없음). 거절은 `429` + `code`(`rpm_limit`·`tpm_limit`·`inflight_limit`·`daily_budget_exceeded`), Valkey 장애는 fail-closed `503`. 정산은 `usage`가 있으면 `(prompt+completion) − 선차감`만큼 TPM을 보정하고 `nopsy:usage:*`를 `HINCRBY`, 캐시 적중이면 선차감을 환불하고 `requests`·`cache_hits`만 올린다. 비정상 종료(`usage = None`)는 리스만 반납한다. 업스트림 응답에 `usage`가 없으면(STT 등) 선차감 추정치를 `prompt_tokens`로 정산한다.
 6. **메트릭**: `metrics_listener`(별도 포트, `metrics_listen` 설정)의 `/metrics`만 노출하고 공개 라우터에는 `/metrics` 경로가 없다. 인증 전 거절은 `tenant_id="unknown"`, 모델 해석 전 거절은 `model="unknown"`으로 기록해 클라이언트 입력이 라벨 카디널리티를 키우지 않게 한다.
 7. **폴백**(`handlers::dispatch`): 응답 헤더 전 연결 실패·타임아웃·`429`·`5xx`이면 다음 후보 모델로 넘어가고(`nopsy_model_fallbacks_total`), 후보 모델의 엔드포인트가 모두 `CIRCUIT_OPEN`이면 호출 전에 건너뛴다. `429` 외 `4xx`는 그대로 반환하며 마지막 후보의 오류는 가공 없이 반환한다. 폴백 응답은 `x-nopsy-cache-status: BYPASS`(캐시 비저장)이고 `x-nopsy-resolved-model`·정산·메트릭은 최종 모델 기준이다. 쿼터 선차감은 최초 한 번만 한다. 라우팅 결과(`RoutingInfo`: `route_rule`, `fallback_attempts`, `endpoint_id`, `routing_mode`, `prefix_hash`)는 `Routed`가 보유하며 M3.2 `AuditRecord.routing`이 사용한다. `x-nopsy-route-hint` 요청 헤더가 `route_hint` 규칙 조건에 쓰인다.
-8. SSE는 청크를 가공 없이 그대로 중계한다(M3의 가드레일이 중간에 끼워진다).
+8. SSE는 `usage` 정산을 위해 `tap`으로 감싸 중계하며, 출력 가드가 있으면 그 앞단에서 텍스트 델타만 필터링한다.
+
+## 가드레일 (M3.1)
+
+- **엔진**: `Guardrail::check_input`이 요청 본문의 텍스트 필드(`fields::visit_input_texts`)를 `ScanFilter(Input)`로 한 번에 처리한다. 결과 `InputVerdict { action, triggered, output }` — `output`은 요청별 `Vault`를 쥔 `OutputGuard`이며 `Routed.output_guard`에 실려 응답 중계가 소비한다(`chat`·`audio_transcription`만, embedding·rerank는 `None`). 시크릿으로 `BLOCKED`면 Vault를 즉시 `wipe`하고 `output`은 없다.
+- **스캐너**: `meta::Regex::new_many`로 후보 시작점을 찾고, 같은 시작점에서 패턴 우선순위 순으로 anchored 재탐색 → 경계 규칙(숫자/영숫자 이웃) → 검증기(RRN·Luhn·SSN·IBAN mod97)를 통과한 첫 일치를 채택한다. 최대 일치 길이는 `MAX_MATCH_LEN = 200`바이트.
+- **Hold-back**: `ScanFilter`는 버퍼에서 확정 일치를 처리한 뒤, (a) 마지막 일치가 이후 입력으로 더 길어지거나 다른 패턴이 될 수 있거나(`Scanner::is_live`), (b) 접미부가 어떤 패턴의 접두사(`live_tail_start`, `MatchKind::All` 비최소화 dense DFA, anchored 전용)이면 그 지점부터 보류하고 앞부분만 내보낸다. 버퍼는 `String`이라 UTF-8 문자 경계가 깨지지 않는다. 이메일 로컬 파트 규칙 때문에 마지막 "단어"는 공백 등 구분자나 종료 전까지 보류된다. 청크 분할에 결과가 불변임을 전수 2분할 + 의사난수 N분할 테스트로 검증한다. DFA 최소화(`minimize`)는 빌드 시간이 비현실적이라 쓰지 않는다.
+- **Vault**: `HMAC-SHA256(요청별 난수 키, TYPE‖0‖값)` 앞 6바이트 hex → `[[PII:TYPE:HEX12]]`. 원문은 `Zeroizing<String>`, 키는 `Zeroizing<[u8;32]>`. `Arc<Vault>`는 `OutputGuard`와 살아 있는 필터들이 공유하며 마지막 참조가 사라지면(스트림 종료·끊김) `Drop`에서 `wipe`한다.
+- **SSE**: `SseGuard`는 줄 단위로 버퍼링해 `data:` JSON의 `choices[].delta.{content,reasoning_content,reasoning}`·`choices[].text`만 `(choice.index, 필드)`별 필터로 처리하고, 변경이 없는 프레임은 원본 바이트 그대로 통과시킨다. `finish_reason` 프레임과 `[DONE]`/스트림 종료에서 보류 텍스트를 flush한다(합성 프레임). 시크릿이면 해당 프레임까지만 내보내고 `event: error` + `output_policy_violation` 프레임 후 종료한다(`[DONE]` 없음). Ollama 경로는 OpenAI SSE에 가드를 적용한 뒤 `SseToNdjson`이 오류 프레임을 `{"error": ...}` NDJSON 한 줄로 변환한다.
+- **헤더 규칙**: 비스트리밍은 본문 검사 후 `x-nopsy-guardrail-action`에 입력·출력 판정을 병합한다(출력 `BLOCKED` → `400 output_policy_violation` + `BLOCKED` 헤더). SSE는 헤더가 먼저 나가므로 입력 판정만 반영하고 출력 판정은 `nopsy_guardrail_actions_total{stage="output"}`와(M3.2) `AuditRecord`에 기록한다.
+- **캐시**: 입력이 `REDACTED`면 캐시 저장·조회를 우회해야 한다(M4에서 `cache_status = BYPASS`로 강제).
+
+## ML 분류기와 감사 로그 (M3.2)
+
+- **예산**: `guardrail::classifier::MlGuard` — 유한 스레드풀(`threads`) + 유한 대기열(`queue`, `try_send` 실패 = 포화) + `timeout`(대기열+추론). 포화·타임아웃·오류는 `fail_closed`(기본)면 차단, `fail_open`이면 통과하며 사유가 `triggered_scanners`(`ml_saturated`·`ml_timeout`·`ml_error`·`ml_injection`)에 남는다. 정규식 검사가 이미 `BLOCKED`면 ML은 호출하지 않는다. 분류 입력은 가명화 후 텍스트 필드를 합친 것(앞·뒤 4096자로 절단).
+- **추론기**: `Scorer` trait. `ml-onnx` feature는 `onnx::OrtScorer`(`ort`는 `libonnxruntime`을 동적 로드, `tokenizers`)로 INT8 ONNX 시퀀스 분류 모델을 구현한다(`injection_index` 클래스 확률 = softmax). 설정(`guardrail_ml`)이 있는데 feature가 없거나 모델을 읽지 못하면 기동 실패다. 실제 모델 검증은 `NOPSY_TEST_ONNX_MODEL`·`NOPSY_TEST_ONNX_TOKENIZER`·`ORT_DYLIB_PATH`를 주고 `--ignored`로 실행한다.
+- **감사**: `audit_log`(`-`=stdout 또는 파일 경로)를 설정하면 요청당 한 줄 NDJSON을 쓴다. 입력 차단(`400`)도 기록된다. `x-nopsy-guardrail-action` 헤더는 비스트리밍이면 입력·출력 판정을 병합하고, SSE는 헤더가 먼저 나가므로 입력 판정만 담으며 출력 판정은 `AuditRecord.guardrail.output_action`과 `nopsy_guardrail_actions_total{stage="output"}`에만 남는다.
+
+## 미디어 검증 (M3.3)
+
+- **이미지**: 라우팅(모달리티 검사) 뒤·가드레일 앞에서 `validate_images`가 `image_url`을 모두 모아 `max_images`를 다운로드 전에 검사하고, `data:image/{png,jpeg,webp};base64` 는 블로킹 풀에서 디코딩·헤더 파싱(`max_image_bytes`, `max_pixels`, 선언 MIME과 실제 형식 일치)한다. 한도는 후보 첫 모델의 `mm_limits`(없으면 `DEFAULT_LIMITS` 4장·10 MiB·4194304px). 선차감 이미지 토큰은 고정 `IMAGE_TOKENS`에서 헤더 해상도 기반 `ceil(w*h/784)` 합으로 정밀화한다.
+- **원격 URL**: `https` + `allowed_image_hosts` 정확 일치(대소문자 무시, 사용자정보 불가)만 `HttpsFetcher`로 내려받아 `data:` URI로 치환한다. 해석된 IP 중 하나라도 차단 대역(루프백·사설·링크로컬[메타데이터 `169.254.169.254`]·CGNAT·멀티캐스트·예약·문서용, IPv4 내장 IPv6[mapped/NAT64/6to4])이면 거절하고, 검증한 주소로 연결을 고정(`resolve`)하며 프록시·리다이렉트를 따르지 않고 `max_image_bytes`로 스트림을 끊는다. 오류: 호스트·스킴 `403 image_host_not_allowed`, 차단 IP `403 image_address_blocked`, 한도·형식 `400`(`too_many_images`·`image_too_large`·`image_resolution_too_large`·`unsupported_image_type`·`invalid_image`·`invalid_image_url`·`image_fetch_failed`).
+- **오디오**: `audio_transcriptions`가 파일 파트의 확장자(`wav|mp3|flac|m4a|ogg|webm`)와 매직바이트 일치를 검사하고(`400 unsupported_audio`) 합계가 `max_audio_upload_bytes`를 넘으면 `400 audio_too_large`. 본문 자체는 `DefaultBodyLimit`(오디오 라우트 `max_audio_upload_bytes`, JSON 라우트 `max_json_body_bytes` 기본 64 MiB)로도 제한된다.
 
 ## Commands
 
 ```bash
 cargo test -p nopsy-gateway                 # 단위 + Mock vllm 통합 테스트 (외부 데몬 불필요)
+cargo test -p nopsy-gateway --features ml-onnx   # ONNX 분류기 포함 빌드(실모델 테스트는 --ignored + NOPSY_TEST_ONNX_MODEL 등)
 NOPSY_TEST_VALKEY_URL=redis://127.0.0.1:6390 cargo test -p nopsy-gateway -- --ignored   # Valkey 통합 (docker-compose.test.yml)
 cargo run -p nopsy-gateway -- --config gateway.yaml
 ```
@@ -56,4 +82,11 @@ internal_ollama:                      # 선택. 무인증 내부 Ollama 포트 �
 health_routing: true                  # true면 Valkey의 telemetry 스냅샷으로 엔드포인트 선택(valkey_url 필수)
 endpoints:                            # health_routing: false일 때만 쓰는 정적 라우팅
   exaone: ["http://vllm-exaone:8000"]
+allowed_image_hosts: [img.corp.example]   # 선택. 원격 이미지 https 허용 호스트(기본: 인라인 data: 만)
+audit_log: /var/log/nopsy/audit.ndjson    # 선택. "-"는 stdout
+guardrail_ml:                         # 선택. `--features ml-onnx` 빌드 필요
+  onnxruntime_lib: /usr/lib/libonnxruntime.so
+  model_path: /models/injection-int8.onnx
+  tokenizer_path: /models/tokenizer.json
+  timeout_ms: 50                      # 기본값들: threshold 0.5, threads 2, queue 32, fail_closed true
 ```

@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use crate::key::VirtualKey;
-use crate::model::{Modality, ModelSpec, Task};
+use crate::model::{Modality, ModelSpec, Task, VirtualModel};
 use crate::request::CanonicalRequest;
 
 // ---------- KeyStore ----------
@@ -108,6 +108,10 @@ pub trait ModelRouter: Send + Sync {
     fn resolve(&self, req: &CanonicalRequest, estimated_input_tokens: u64) -> Result<Resolution, RouteError>;
     /// `/v1/models`, `/api/tags`용 실제 모델 카탈로그.
     fn catalog(&self) -> Vec<ModelSpec>;
+    /// `/v1/models`에 함께 노출할 가상 모델.
+    fn virtual_models(&self) -> Vec<VirtualModel> {
+        Vec::new()
+    }
 }
 
 // ---------- EndpointRouter ----------
@@ -154,9 +158,69 @@ impl GuardrailAction {
     }
 }
 
+impl GuardrailAction {
+    /// 더 강한 판정을 고른다(`Blocked > Redacted > Allow`).
+    pub fn merge(self, other: Self) -> Self {
+        use GuardrailAction::*;
+        match (self, other) {
+            (Blocked, _) | (_, Blocked) => Blocked,
+            (Redacted, _) | (_, Redacted) => Redacted,
+            _ => Allow,
+        }
+    }
+}
+
+/// 텍스트 델타 필터가 한 번 호출에서 돌려주는 결과.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilterChunk {
+    /// 지금 내보내도 안전한 텍스트(복원·마스킹 적용 후).
+    pub text: String,
+    /// 시크릿이 감지되어 이후 출력을 중단해야 한다.
+    pub blocked: bool,
+    /// 이번 호출에서 새 PII가 마스킹되었다.
+    pub redacted: bool,
+}
+
+/// 청크 경계에 걸친 민감 문자열을 Hold-back으로 처리하는 스트림 단위 출력 필터.
+pub trait TextFilter: Send {
+    fn feed(&mut self, delta: &str) -> FilterChunk;
+    /// 스트림 종료 시 보류 중인 텍스트를 모두 내보낸다.
+    fn finish(&mut self) -> FilterChunk;
+}
+
+/// 입력 검사 결과가 만든 요청 단위 출력 가드(예: Vault). 모든 필터가 사라지면 자원이 소거된다.
+pub trait OutputGuard: Send + Sync {
+    /// 선택지(choice)·필드마다 독립된 Hold-back 상태를 가진 필터를 만든다.
+    fn text_filter(&self) -> Box<dyn TextFilter>;
+}
+
+pub struct InputVerdict {
+    pub action: GuardrailAction,
+    /// 감사 로그용 스캐너 이름(원문 없음).
+    pub triggered: Vec<&'static str>,
+    pub output: Option<Arc<dyn OutputGuard>>,
+    /// ML 인젝션 분류기 점수(미사용·실패 시 `None`).
+    pub ml_score: Option<f32>,
+    /// 입력 검사에 걸린 시간(마이크로초).
+    pub scan_latency_us: u64,
+}
+
+impl InputVerdict {
+    pub fn allow() -> Self {
+        Self {
+            action: GuardrailAction::Allow,
+            triggered: Vec::new(),
+            output: None,
+            ml_score: None,
+            scan_latency_us: 0,
+        }
+    }
+}
+
 #[async_trait]
 pub trait GuardrailEngine: Send + Sync {
-    async fn check_input(&self, req: &mut CanonicalRequest) -> GuardrailAction;
+    /// 입력을 검사·정화(가명화·제거)한다. `Blocked`이면 업스트림으로 보내지 않는다.
+    async fn check_input(&self, req: &mut CanonicalRequest) -> InputVerdict;
 }
 
 // ---------- CacheStore ----------
@@ -172,7 +236,7 @@ pub struct AllowAllGuardrail;
 
 #[async_trait]
 impl GuardrailEngine for AllowAllGuardrail {
-    async fn check_input(&self, _req: &mut CanonicalRequest) -> GuardrailAction {
-        GuardrailAction::Allow
+    async fn check_input(&self, _req: &mut CanonicalRequest) -> InputVerdict {
+        InputVerdict::allow()
     }
 }

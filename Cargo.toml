@@ -17,11 +17,15 @@ base64 = "0.22"
 axum = { version = "0.8", features = ["multipart"] }
 bytes = "1"
 futures = "0.3"
+getrandom = "0.3"
+hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
 notify = "8"
 prost = "0.14"
 prometheus = { version = "0.14", default-features = false }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic"] }
+regex-automata = "0.4"
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
 tempfile = "3"
@@ -31,6 +35,7 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 thiserror = "2"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
 tonic = "0.14"
 tonic-prost = "0.14"
 tonic-prost-build = "0.14"
@@ -40,4 +45,5 @@ tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = "1"
 uuid = { version = "1", features = ["v7"] }

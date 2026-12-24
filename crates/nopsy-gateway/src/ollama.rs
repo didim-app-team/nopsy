@@ -250,6 +250,12 @@ impl SseToNdjson {
         let Ok(v) = serde_json::from_str::<Value>(data) else {
             return;
         };
+        if let Some(e) = v.get("error") {
+            let msg = e["message"].as_str().or_else(|| e.as_str()).unwrap_or("upstream error");
+            out.push(ndjson(&json!({"error": msg})));
+            self.done_sent = true;
+            return;
+        }
         if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
             self.usage = Some(u.clone());
         }
@@ -390,5 +396,17 @@ mod tests {
         let last = conv.finish();
         assert_eq!(last.len(), 1);
         assert!(conv.finish().is_empty(), "종료 프레임은 한 번만");
+    }
+
+    #[test]
+    fn error_frame_becomes_ndjson_error_and_ends_the_stream() {
+        let mut conv = SseToNdjson::new(Flavor::Chat, "m");
+        let out = conv.feed(
+            b"event: error\ndata: {\"error\":{\"message\":\"blocked\",\"code\":\"output_policy_violation\"}}\n\n",
+        );
+        assert_eq!(out.len(), 1);
+        let v: Value = serde_json::from_slice(&out[0]).unwrap();
+        assert_eq!(v["error"], "blocked");
+        assert!(conv.finish().is_empty(), "오류 뒤에는 done 프레임을 보내지 않는다");
     }
 }

@@ -233,6 +233,10 @@ impl ModelRouter for CatalogRouter {
     fn catalog(&self) -> Vec<ModelSpec> {
         self.table.load().models.clone()
     }
+
+    fn virtual_models(&self) -> Vec<VirtualModel> {
+        self.table.load().virtuals.clone()
+    }
 }
 
 #[cfg(test)]

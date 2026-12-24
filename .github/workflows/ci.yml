@@ -19,6 +19,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo clippy -p nopsy-gateway --features ml-onnx --all-targets -- -D warnings
+      - run: cargo test -p nopsy-gateway --features ml-onnx --lib
 
   integration:
     runs-on: ubuntu-latest

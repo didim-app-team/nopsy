@@ -122,7 +122,9 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 ### 3.4 가드레일 판정 및 감사 이벤트(`AuditRecord`) 스키마
 
 - **Round-trip PII 토큰 포맷**: `[[PII:{ENTITY_TYPE}:{HMAC_HEX_12}]]` (예: `[[PII:KR_RRN:9f3a1c8b02e1]]`). 요청별 임시 비밀키와 `Vault` 매핑은 메모리에서만 유지되며 스트림 종료 즉시 `zeroize`로 소거한다.
-- **UTF-8 보존 스트리밍 Hold-back 규칙**: SSE/NDJSON 파서가 추출한 텍스트 델타를 DFA 스캐너에 투입하되, 부분 일치(`live`) 접미 구간은 보류 버퍼에 유지하고 불일치 확정(`dead`) 구간만 **유효한 UTF-8 문자 경계(`floor_char_boundary`)** 단위로 잘라 클라이언트에 플러시한다.
+- **기본 정책 (M3.1)**: 입력 — 시크릿(`secret_*`: OpenAI·AWS·GitHub·Slack·Google API 키, PEM 개인키 헤더, Nopsy `VirtualKey`)은 `BLOCKED`(`400 input_policy_violation`, 원문은 어디에도 남기지 않음), PII(`KR_RRN`[날짜 검증 + 체크섬 또는 하이픈 형식]·`KR_PHONE`·`CARD`[Luhn]·`EMAIL`·`US_SSN`·`IBAN`[mod97])는 Vault 토큰으로 가명화(`REDACTED`), 비가시 문자(`U+200B`·`U+2060`·`U+FEFF`·`U+180E`·`U+00AD`·양방향 제어 `U+202A–202E`/`U+2066–2069`·태그 `U+E0001–E007F`)는 제거(`REDACTED`; `ZWJ`는 이모지 때문에 유지). 출력 — Vault 토큰은 원문으로 복원하고(복원된 텍스트는 재검사하지 않음), 새로 나타난 시크릿은 `BLOCKED`, 새로 나타난 PII는 `[REDACTED:<TYPE>]`로 마스킹(`REDACTED`). 숫자형 패턴은 앞뒤가 ASCII 숫자(IBAN은 영숫자)이면 일치로 보지 않는다. 비스트리밍 출력이 `BLOCKED`이면 `400 output_policy_violation`을 반환한다.
+- **검사 대상 텍스트 필드(입력)**: `chat` — `messages[].content`(문자열 또는 `type: text` 파트), `messages[].tool_calls[].function.arguments`, `prompt`; `embedding` — `input`(문자열·문자열 배열)과 `messages`; `rerank` — `query`, `documents`(문자열 또는 `{text}`); `audio_transcription` — `prompt`. 출력은 `chat`의 `choices[].message.content`·`choices[].text`·스트림 `delta.content`, STT의 `text`·`segments[].text`이며(추가: `reasoning_content`·툴 호출 `arguments`) `embedding`·`rerank` 출력은 검사하지 않는다.
+- **UTF-8 보존 스트리밍 Hold-back 규칙**: SSE/NDJSON 파서가 추출한 텍스트 델타를 DFA 스캐너에 투입하되, 부분 일치(`live`) 접미 구간은 보류 버퍼에 유지하고 불일치 확정(`dead`) 구간만 **유효한 UTF-8 문자 경계** 단위로 잘라 클라이언트에 플러시한다. 일치 직후에도 더 길어질 수 있으면(`live`) 보류하며, 분할 위치와 무관하게 결과가 같아야 한다.
 - **ONNX 추론 예산**: ML 분류기(`ml-onnx` feature)는 INT8 양자화 모델을 기본으로 사용하며, 전용 스레드풀 대기 포함 최대 타임아웃(기본 `50ms`) 초과 시 스테이지 정책(`fail_closed` 기본)에 따라 처리한다.
 - **감사 이벤트 (`AuditRecord`, NDJSON / OTLP Log)**:
 

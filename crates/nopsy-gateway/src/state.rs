@@ -2,11 +2,15 @@ use std::sync::Arc;
 
 use nopsy_common::{EndpointRouter, GuardrailEngine, KeyStore, ModelRouter, QuotaLimiter, TokenEstimator};
 
+use crate::audit::{AuditSink, NoopAudit};
 use crate::estimator::ApproxTokenEstimator;
+use crate::media::MediaPolicy;
 use crate::metrics::Metrics;
 use crate::quota::NoopQuota;
 
 pub const DEFAULT_MAX_AUDIO_UPLOAD_BYTES: usize = 26_214_400;
+/// JSON 본문 상한: 인라인 `data:` 이미지(`max_images` × `max_image_bytes`의 base64) + 텍스트를 담는다.
+pub const DEFAULT_MAX_JSON_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -18,7 +22,10 @@ pub struct AppState {
     pub quota: Arc<dyn QuotaLimiter>,
     pub estimator: Arc<dyn TokenEstimator>,
     pub http: reqwest::Client,
+    pub audit: Arc<dyn AuditSink>,
+    pub media: Arc<MediaPolicy>,
     pub max_audio_upload_bytes: usize,
+    pub max_json_body_bytes: usize,
     /// 내부 Ollama 리스너 전용: 무인증 요청을 이 `key_id`로 매핑한다.
     pub default_key_id: Option<String>,
 }
@@ -39,13 +46,26 @@ impl AppState {
             quota: Arc::new(NoopQuota),
             estimator: Arc::new(ApproxTokenEstimator),
             http: reqwest::Client::new(),
+            audit: Arc::new(NoopAudit),
+            media: Arc::new(MediaPolicy::default()),
             max_audio_upload_bytes: DEFAULT_MAX_AUDIO_UPLOAD_BYTES,
+            max_json_body_bytes: DEFAULT_MAX_JSON_BODY_BYTES,
             default_key_id: None,
         }
     }
 
     pub fn with_quota(mut self, quota: Arc<dyn QuotaLimiter>) -> Self {
         self.quota = quota;
+        self
+    }
+
+    pub fn with_media(mut self, media: MediaPolicy) -> Self {
+        self.media = Arc::new(media);
+        self
+    }
+
+    pub fn with_audit(mut self, audit: Arc<dyn AuditSink>) -> Self {
+        self.audit = audit;
         self
     }
 

@@ -246,3 +246,29 @@ async fn virtual_model_grants_access_to_targets_and_unauthorized_names_are_forbi
         200
     );
 }
+
+#[tokio::test]
+async fn models_lists_virtual_models_allowed_for_the_key() {
+    let (p, _) = mock(200).await;
+    let (s, _) = mock(200).await;
+    let (app, _) = app_static(p, s);
+    let req = axum::http::Request::builder()
+        .uri("/v1/models")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let r = send(&app, req).await;
+    let data = r.json()["data"].clone();
+    let ids: Vec<&str> = data
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["primary", "auto", "strict"], "키가 허용한 실제·가상 모델만");
+    let auto = &data[1];
+    assert_eq!(
+        (auto["x_nopsy_virtual"].clone(), auto["x_nopsy_task"].clone()),
+        (json!(true), json!("chat"))
+    );
+}
