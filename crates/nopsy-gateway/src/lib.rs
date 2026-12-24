@@ -1,11 +1,14 @@
 //! Nopsy gateway. 설계: `DESIGN.md`.
 
+pub mod affinity;
 pub mod catalog;
 pub mod config;
 pub mod endpoints;
 pub mod error;
 pub mod estimator;
 pub mod handlers;
+pub mod health;
+pub mod health_router;
 pub mod keystore;
 pub mod metrics;
 pub mod ollama;
@@ -13,6 +16,7 @@ pub mod proxy;
 pub mod quota;
 pub mod reload;
 pub mod state;
+pub mod valkey_sync;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;

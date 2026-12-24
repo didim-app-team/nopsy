@@ -15,7 +15,7 @@
 |------|------|-------------|------|
 | **M0** | 기술 조사, 설계 리뷰 반영 및 아키텍처·일정 확정 | `ARCHITECTURE.md`, `ROADMAP.md` | 완료 |
 | **M1** | 워크스페이스·CI 기반 구축 + 다중 태스크 어댑터(Chat/Embed/Rerank/STT·Ollama) + Virtual Key/쿼터/메트릭 | `nopsy-common`, `nopsy-gateway`, `README.md`, CI | 완료 |
-| **M2** | RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 태스크·모달리티 인식 모델 라우팅 | `nopsy-proto`, `nopsy-telemetry`, Valkey 헬스 연동 | 예정 |
+| **M2** | RSMD·Kubelet 텔레메트리 수집기 + 엔드포인트 서킷브레이커 & 라우팅 + 태스크·모달리티 인식 모델 라우팅 | `nopsy-proto`, `nopsy-telemetry`, Valkey 헬스 연동 | 완료 |
 | **M3** | 2단계 스트리밍 가드레일 + 멀티모달 입력·SSRF 보안 가드 | `nopsy-gateway` 가드레일·미디어 검증 모듈 | 예정 |
 | **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 예정 |
 | **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 예정 |
@@ -93,3 +93,7 @@
    - NPU 사용량의 테넌트별 비용·전력 귀속(`RSMD` 전력 연동)도 이 계획에서 함께 다룬다. 당분간은 Grafana(`/metrics`)와 `AuditRecord` 외부 수집으로 대체한다.
 8. **`NopsyModel` 자동 확장 (Post-M6)**:
    - `vllm_queue_waiting` 등 `telemetry` 지표 기반 replica 자동 조정과 Cold Compile 시간을 고려한 확장 정책.
+9. **RSMD 필드·DRA CDI 매핑 실장비 검증 (M2 이후, NPU 배포 시)**:
+   - 벤더링 `rbln_services.proto`에 `p_state`·`rbln_npu_health`가 있는지(ARCHITECTURE.md §3.5 대체 규칙 적용 여부), DRA 모드 `PodResourcesLister`의 `dynamic_resources[].claim_resources[].cdi_devices[].name`이 RSMD `Device.uuid`/`name`과 매칭되는 형태인지, Rebel100(`RBLN-CR13`) `dev_id` 값을 실장비에서 확인한다.
+10. **OTLP 직접 익스포트 보류 (M2.1)**:
+   - `telemetry`는 Prometheus `/metrics`만 구현한다. OTLP는 OTel Collector의 Prometheus receiver 스크랩으로 대체하며, 직접 OTLP push가 필요해지면 추가한다.

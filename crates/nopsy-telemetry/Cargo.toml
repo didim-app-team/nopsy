@@ -1,0 +1,38 @@
+[package]
+name = "nopsy-telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "nopsy_telemetry"
+
+[[bin]]
+name = "nopsy-telemetry"
+path = "src/main.rs"
+
+[dependencies]
+nopsy-common.workspace = true
+nopsy-proto.workspace = true
+anyhow = "1"
+async-trait.workspace = true
+axum.workspace = true
+hyper-util = { version = "0.1", features = ["tokio"] }
+prometheus.workspace = true
+redis.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
+tonic.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+uuid.workspace = true
+http-body-util.workspace = true
+tempfile.workspace = true

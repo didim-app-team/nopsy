@@ -29,6 +29,19 @@ impl Protocol {
     }
 }
 
+/// 감사 로그(`AuditRecord.routing`, ARCHITECTURE.md §3.4)에 실리는 라우팅 결과.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct RoutingInfo {
+    pub requested_model: String,
+    pub resolved_model: String,
+    pub route_rule: Option<String>,
+    pub fallback_attempts: u32,
+    pub endpoint_id: Option<String>,
+    pub npu_family: Option<String>,
+    pub routing_mode: Option<String>,
+    pub prefix_hash: Option<String>,
+}
+
 /// 인그레스 프로토콜과 무관한 내부 정규화 요청.
 #[derive(Debug, Clone)]
 pub struct CanonicalRequest {
@@ -44,6 +57,10 @@ pub struct CanonicalRequest {
     pub input_modalities: BTreeSet<Modality>,
     /// STT 업로드 파일 크기(바이트). 토큰 추정용이며 다른 태스크는 `None`.
     pub audio_bytes: Option<u64>,
+    /// 인증된 키의 테넌트. 라우팅 규칙(`tenant_ids`)과 캐시 네임스페이스가 사용한다.
+    pub tenant_id: String,
+    /// `x-nopsy-route-hint` 헤더 값.
+    pub route_hint: Option<String>,
 }
 
 /// JSON 안의 `image_url` / `input_audio` 파트를 재귀 탐지한다 (text는 제외).

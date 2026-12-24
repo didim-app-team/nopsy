@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -9,7 +9,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use futures::{StreamExt, TryStreamExt};
-use nopsy_common::{CanonicalRequest, GuardrailAction, Modality, Protocol, Task, Usage, VirtualKey, detect_modalities};
+use nopsy_common::{
+    CanonicalRequest, GuardrailAction, InflightGuard, Modality, ModelSpec, Picked, Protocol, RoutingInfo, Task, Usage,
+    VirtualKey, detect_modalities,
+};
 use serde_json::{Map, Value, json};
 
 use crate::error::ApiError;
@@ -43,10 +46,16 @@ struct Routed {
     req: CanonicalRequest,
     resolved_model: String,
     pool: String,
+    path: String,
     url: String,
     guardrail: GuardrailAction,
     upstream_body: Value,
     estimated_tokens: u64,
+    /// 로컬 in-flight 가드. 승인되면 `Settlement`로 이동한다.
+    inflight: Option<InflightGuard>,
+    /// 아직 시도하지 않은 폴백 후보(우선순위 순).
+    pending: VecDeque<ModelSpec>,
+    routing: RoutingInfo,
 }
 
 impl Routed {
@@ -56,8 +65,81 @@ impl Routed {
             resolved_model: self.resolved_model.clone(),
             pool: self.pool.clone(),
             guardrail: self.guardrail,
-            cache_status,
+            // 폴백으로 생성된 응답은 요청 별칭의 캐시에 저장·조회하지 않는다(ARCHITECTURE §1.7).
+            cache_status: if self.routing.fallback_attempts > 0 {
+                "BYPASS"
+            } else {
+                cache_status
+            },
         }
+    }
+
+    /// 선택된 모델·엔드포인트로 업스트림 요청 정보를 갱신한다.
+    fn apply(&mut self, spec: &ModelSpec, picked: Picked) {
+        let ep = picked.endpoint;
+        self.upstream_body["model"] = json!(spec.name);
+        self.url = format!("{}{}", ep.base_url.trim_end_matches('/'), self.path);
+        self.resolved_model = spec.name.clone();
+        self.pool = ep.pool.clone();
+        self.inflight = picked.guard;
+        self.routing.resolved_model = spec.name.clone();
+        self.routing.endpoint_id = Some(ep.id);
+        self.routing.npu_family = Some(ep.pool);
+        self.routing.routing_mode = Some(picked.mode.to_string());
+        self.routing.prefix_hash = picked.prefix_hash.map(|h| format!("{h:016x}"));
+    }
+}
+
+/// 후보를 순서대로 훑어 엔드포인트를 가진 첫 모델을 고른다. 이미 선택된 모델(`from`)이 있으면 폴백으로 보고
+/// 전환마다 `nopsy_model_fallbacks_total`을 올린다. 반환값의 `u32`는 건너뛴 후보 수(폴백 횟수)다.
+fn select_endpoint(
+    state: &AppState,
+    req: &CanonicalRequest,
+    pending: &mut VecDeque<ModelSpec>,
+    from: Option<String>,
+) -> Option<(ModelSpec, Picked, u32)> {
+    let mut prev = from;
+    let mut hops = 0;
+    while let Some(spec) = pending.pop_front() {
+        if let Some(p) = &prev {
+            state.metrics.model_fallback(p, &spec.name);
+            hops += 1;
+        }
+        match state.endpoints.pick(&spec, req) {
+            Some(picked) => return Some((spec, picked, hops)),
+            None => prev = Some(spec.name.clone()),
+        }
+    }
+    None
+}
+
+/// 업스트림을 호출한다. 응답 헤더 전 실패(연결 오류·타임아웃·`429`·`5xx`)는 다음 후보로 폴백하고,
+/// 그 외 `4xx`는 그대로 반환한다.
+async fn dispatch(
+    state: &AppState,
+    r: &mut Routed,
+    st: &mut Settlement,
+    build: impl Fn(&Routed) -> Result<reqwest::RequestBuilder, ApiError>,
+) -> Result<reqwest::Response, ApiError> {
+    loop {
+        let result = build(r)?.send().await;
+        let retriable = match &result {
+            Err(_) => true,
+            Ok(resp) => resp.status().as_u16() == 429 || resp.status().is_server_error(),
+        };
+        if retriable && !r.pending.is_empty() {
+            // 폴백 모델의 엔드포인트 선택(Prefix-Affinity)에 본문이 필요하므로 잠시 되돌려 놓는다.
+            r.req.body = std::mem::take(&mut r.upstream_body);
+            let next = select_endpoint(state, &r.req, &mut r.pending, Some(r.resolved_model.clone()));
+            r.upstream_body = std::mem::take(&mut r.req.body);
+            if let Some((spec, picked, hops)) = next {
+                r.routing.fallback_attempts += hops;
+                r.apply(&spec, picked);
+                st.set_model(&spec.name);
+                continue;
+            }
+        }
+        return result.map_err(proxy::upstream_error);
     }
 }
 
@@ -80,7 +162,7 @@ fn rejected(obs: &mut Option<Obs>, e: ApiError) -> ApiError {
 async fn admit(
     state: &AppState,
     key: &Arc<VirtualKey>,
-    r: &Routed,
+    r: &mut Routed,
     obs: &mut Option<Obs>,
 ) -> Result<Settlement, ApiError> {
     let lease = match state.quota.acquire(key, &r.req.request_id, r.estimated_tokens).await {
@@ -91,6 +173,7 @@ async fn admit(
         }
     };
     let mut st = Settlement::new(state.quota.clone(), key.clone(), lease, r.resolved_model.clone());
+    st.guard = r.inflight.take();
     if let Some(mut o) = obs.take() {
         o.admitted();
         st.obs = Some(o);
@@ -103,6 +186,7 @@ async fn admit(
 async fn prepare(
     state: &AppState,
     key: &VirtualKey,
+    headers: &HeaderMap,
     protocol: Protocol,
     task: Task,
     body: Value,
@@ -124,15 +208,19 @@ async fn prepare(
     let modalities = detect_modalities(&body);
     let mut req = new_request(protocol, task, model, stream, body, modalities);
     req.audio_bytes = audio_bytes;
+    req.tenant_id = key.tenant_id.clone();
+    req.route_hint = headers
+        .get("x-nopsy-route-hint")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
 
-    let resolution = state.models.resolve(&req, 0)?;
-    let spec = resolution
-        .candidates
-        .into_iter()
-        .next()
-        .expect("resolution has a candidate");
-    if let Some(o) = obs.as_mut() {
-        o.model = spec.name.clone();
+    let estimated_tokens = state.estimator.estimate_input_tokens(&req);
+    let resolution = state.models.resolve(&req, estimated_tokens)?;
+    let mut pending: VecDeque<ModelSpec> = resolution.candidates.into();
+    if let Some(o) = obs.as_mut()
+        && let Some(first) = pending.front()
+    {
+        o.model = first.name.clone();
     }
     let guardrail = state.guardrail.check_input(&mut req).await;
     state.metrics.guardrail_action("input", guardrail.as_str());
@@ -142,26 +230,37 @@ async fn prepare(
             "request blocked by guardrail",
         ));
     }
-    let ep = state
-        .endpoints
-        .pick(&spec.name, &req)
-        .ok_or_else(|| ApiError::no_endpoint(&spec.name))?;
+    let first_name = pending.front().map(|m| m.name.clone()).unwrap_or_default();
+    let (spec, picked, hops) =
+        select_endpoint(state, &req, &mut pending, None).ok_or_else(|| ApiError::no_endpoint(&first_name))?;
+    if let Some(o) = obs.as_mut() {
+        o.model = spec.name.clone();
+    }
 
-    let estimated_tokens = state.estimator.estimate_input_tokens(&req);
     let mut upstream_body = std::mem::take(&mut req.body);
-    upstream_body["model"] = json!(spec.name);
     if stream {
         inject_include_usage(&mut upstream_body);
     }
-    Ok(Routed {
-        req,
-        resolved_model: spec.name,
-        pool: ep.pool,
-        url: format!("{}{}", ep.base_url.trim_end_matches('/'), path),
+    let mut routed = Routed {
+        resolved_model: String::new(),
+        pool: String::new(),
+        path: path.to_string(),
+        url: String::new(),
         guardrail,
         upstream_body,
         estimated_tokens,
-    })
+        inflight: None,
+        pending,
+        routing: RoutingInfo {
+            requested_model: req.model.clone(),
+            route_rule: resolution.route_rule,
+            fallback_attempts: hops,
+            ..RoutingInfo::default()
+        },
+        req,
+    };
+    routed.apply(&spec, picked);
+    Ok(routed)
 }
 
 pub async fn chat(State(s): State<AppState>, h: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
@@ -200,15 +299,23 @@ async fn json_endpoint(
     let res = async {
         let key = authenticate(&state, &headers)?;
         note_tenant(&mut obs, &key);
-        let r = prepare(&state, &key, protocol, task, parse_json(&raw)?, None, path, &mut obs).await?;
-        let st = admit(&state, &key, &r, &mut obs).await?;
-        let resp = state
-            .http
-            .post(&r.url)
-            .json(&r.upstream_body)
-            .send()
-            .await
-            .map_err(proxy::upstream_error)?;
+        let mut r = prepare(
+            &state,
+            &key,
+            &headers,
+            protocol,
+            task,
+            parse_json(&raw)?,
+            None,
+            path,
+            &mut obs,
+        )
+        .await?;
+        let mut st = admit(&state, &key, &mut r, &mut obs).await?;
+        let resp = dispatch(&state, &mut r, &mut st, |r| {
+            Ok(state.http.post(&r.url).json(&r.upstream_body))
+        })
+        .await?;
         let meta = r.meta("MISS");
         proxy::relay_settled(resp, meta, st, r.estimated_tokens).await
     }
@@ -251,9 +358,10 @@ pub async fn audio_transcriptions(
             .filter(|p| p.1.is_none())
             .map(|p| (p.0.clone(), json!(String::from_utf8_lossy(&p.3))))
             .collect();
-        let r = prepare(
+        let mut r = prepare(
             &state,
             &key,
+            &headers,
             Protocol::OpenAiAudio,
             Task::AudioTranscription,
             Value::Object(text_fields),
@@ -262,31 +370,28 @@ pub async fn audio_transcriptions(
             &mut obs,
         )
         .await?;
-        let st = admit(&state, &key, &r, &mut obs).await?;
+        let mut st = admit(&state, &key, &mut r, &mut obs).await?;
 
-        let mut form = reqwest::multipart::Form::new();
-        for (name, filename, ctype, data) in parts {
-            if name == "model" {
-                form = form.text("model", r.resolved_model.clone());
-            } else if let Some(filename) = filename {
-                let mut part = reqwest::multipart::Part::bytes(data.to_vec()).file_name(filename);
-                if let Some(ct) = ctype {
-                    part = part
-                        .mime_str(&ct)
-                        .map_err(|e| ApiError::bad_request("invalid_multipart", e.to_string()))?;
+        let resp = dispatch(&state, &mut r, &mut st, |r| {
+            let mut form = reqwest::multipart::Form::new();
+            for (name, filename, ctype, data) in parts.iter().cloned() {
+                if name == "model" {
+                    form = form.text("model", r.resolved_model.clone());
+                } else if let Some(filename) = filename {
+                    let mut part = reqwest::multipart::Part::bytes(data.to_vec()).file_name(filename);
+                    if let Some(ct) = ctype {
+                        part = part
+                            .mime_str(&ct)
+                            .map_err(|e| ApiError::bad_request("invalid_multipart", e.to_string()))?;
+                    }
+                    form = form.part(name, part);
+                } else {
+                    form = form.text(name, String::from_utf8_lossy(&data).into_owned());
                 }
-                form = form.part(name, part);
-            } else {
-                form = form.text(name, String::from_utf8_lossy(&data).into_owned());
             }
-        }
-        let resp = state
-            .http
-            .post(&r.url)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(proxy::upstream_error)?;
+            Ok(state.http.post(&r.url).multipart(form))
+        })
+        .await?;
         let meta = r.meta("BYPASS");
         proxy::relay_settled(resp, meta, st, r.estimated_tokens).await
     }
@@ -356,9 +461,10 @@ async fn ollama_generation(
         }
         .map_err(|m| ApiError::bad_request("invalid_request", m))?;
         let stream = ollama::wants_stream(&src);
-        let r = prepare(
+        let mut r = prepare(
             &state,
             &key,
+            &headers,
             protocol,
             Task::Chat,
             converted,
@@ -367,14 +473,11 @@ async fn ollama_generation(
             &mut obs,
         )
         .await?;
-        let mut st = admit(&state, &key, &r, &mut obs).await?;
-        let resp = state
-            .http
-            .post(&r.url)
-            .json(&r.upstream_body)
-            .send()
-            .await
-            .map_err(proxy::upstream_error)?;
+        let mut st = admit(&state, &key, &mut r, &mut obs).await?;
+        let resp = dispatch(&state, &mut r, &mut st, |r| {
+            Ok(state.http.post(&r.url).json(&r.upstream_body))
+        })
+        .await?;
         let requested = r.req.model.clone();
         let meta = r.meta("MISS");
         st.observe(resp.status().as_u16(), meta.cache_status);
@@ -424,9 +527,10 @@ async fn ollama_embedding(state: AppState, headers: HeaderMap, raw: Bytes) -> Re
         note_tenant(&mut obs, &key);
         let converted =
             ollama::embed_to_openai(&parse_json(&raw)?).map_err(|m| ApiError::bad_request("invalid_request", m))?;
-        let r = prepare(
+        let mut r = prepare(
             &state,
             &key,
+            &headers,
             Protocol::OllamaEmbed,
             Task::Embedding,
             converted,
@@ -435,14 +539,11 @@ async fn ollama_embedding(state: AppState, headers: HeaderMap, raw: Bytes) -> Re
             &mut obs,
         )
         .await?;
-        let mut st = admit(&state, &key, &r, &mut obs).await?;
-        let resp = state
-            .http
-            .post(&r.url)
-            .json(&r.upstream_body)
-            .send()
-            .await
-            .map_err(proxy::upstream_error)?;
+        let mut st = admit(&state, &key, &mut r, &mut obs).await?;
+        let resp = dispatch(&state, &mut r, &mut st, |r| {
+            Ok(state.http.post(&r.url).json(&r.upstream_body))
+        })
+        .await?;
         let meta = r.meta("MISS");
         st.observe(resp.status().as_u16(), meta.cache_status);
         if !resp.status().is_success() {
@@ -500,6 +601,8 @@ fn new_request(
         body,
         input_modalities,
         audio_bytes: None,
+        tenant_id: String::new(),
+        route_hint: None,
     }
 }
 

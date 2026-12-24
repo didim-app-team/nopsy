@@ -201,6 +201,8 @@ pub struct Settlement {
     pub cache_hit: bool,
     /// 요청 관측 핸들. 종료 시(정상·비정상) 정확히 한 번 기록된다.
     pub obs: Option<Obs>,
+    /// 라우터의 로컬 in-flight 가드(드롭 시 해제).
+    pub guard: Option<nopsy_common::InflightGuard>,
 }
 
 impl Settlement {
@@ -213,6 +215,15 @@ impl Settlement {
             usage: None,
             cache_hit: false,
             obs: None,
+            guard: None,
+        }
+    }
+
+    /// 폴백으로 모델이 바뀌면 정산·관측 대상 모델도 바꾼다.
+    pub fn set_model(&mut self, model: &str) {
+        self.model = model.to_string();
+        if let Some(o) = self.obs.as_mut() {
+            o.model = model.to_string();
         }
     }
 

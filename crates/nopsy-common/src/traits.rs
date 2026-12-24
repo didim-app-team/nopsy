@@ -93,6 +93,8 @@ pub enum RouteError {
     TaskMismatch { endpoint: Task, model: Task },
     #[error("model does not support input modality {0:?}")]
     UnsupportedModality(Modality),
+    #[error("no routing target can serve {0} tokens (input + max_tokens)")]
+    ContextLengthExceeded(u64),
 }
 
 /// 시도 순서대로 정렬된 후보. 첫 항목이 1순위다.
@@ -117,9 +119,20 @@ pub struct Endpoint {
     pub pool: String,
 }
 
+/// 요청이 끝날 때까지 들고 있는 로컬 in-flight 해제용 가드(드롭 시 해제).
+pub type InflightGuard = Box<dyn Send + Sync>;
+
+pub struct Picked {
+    pub endpoint: Endpoint,
+    pub guard: Option<InflightGuard>,
+    /// 감사 로그용 라우팅 방식(`static` | `prefix_affinity` | `least_loaded`).
+    pub mode: &'static str,
+    pub prefix_hash: Option<u64>,
+}
+
 pub trait EndpointRouter: Send + Sync {
     /// 모델의 정상 엔드포인트 중 하나를 고른다. 없으면(전부 차단) `None`.
-    fn pick(&self, model: &str, req: &CanonicalRequest) -> Option<Endpoint>;
+    fn pick(&self, model: &ModelSpec, req: &CanonicalRequest) -> Option<Picked>;
 }
 
 // ---------- GuardrailEngine ----------

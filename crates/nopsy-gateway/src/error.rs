@@ -77,6 +77,7 @@ impl From<RouteError> for ApiError {
             RouteError::TaskMismatch { .. } | RouteError::UnsupportedModality(_) => {
                 Self::bad_request("unsupported_task_or_modality", e.to_string())
             }
+            RouteError::ContextLengthExceeded(_) => Self::bad_request("context_length_exceeded", e.to_string()),
         }
     }
 }

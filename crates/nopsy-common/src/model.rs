@@ -64,6 +64,71 @@ impl ModelSpec {
     }
 }
 
+fn default_tier() -> u32 {
+    0
+}
+fn default_weight() -> u32 {
+    1
+}
+fn default_fallback_attempts() -> u32 {
+    2
+}
+
+/// 가상 모델이 가리키는 실제 모델 (`tier` 오름차순으로 시도, 같은 `tier`는 `weight` 비율로 하나 선택).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Target {
+    pub model: String,
+    #[serde(default = "default_tier")]
+    pub tier: u32,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+/// 규칙 조건. 지정한 항목은 모두 일치해야 한다(AND).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleWhen {
+    #[serde(default)]
+    pub min_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub has_tools: Option<bool>,
+    #[serde(default)]
+    pub has_images: Option<bool>,
+    #[serde(default)]
+    pub tenant_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub route_hint: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rule {
+    pub name: String,
+    #[serde(default)]
+    pub when: RuleWhen,
+    pub targets: Vec<Target>,
+}
+
+/// `virtual_models.yaml` 항목 (ARCHITECTURE.md §3.7).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualModel {
+    pub name: String,
+    #[serde(default)]
+    pub task: Task,
+    #[serde(default = "default_fallback_attempts")]
+    pub max_fallback_attempts: u32,
+    #[serde(default)]
+    pub rules: Vec<Rule>,
+    pub default_targets: Vec<Target>,
+}
+
+/// `virtual_models.yaml` 파일 최상위.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualModelsFile {
+    #[serde(default)]
+    pub virtual_models: Vec<VirtualModel>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

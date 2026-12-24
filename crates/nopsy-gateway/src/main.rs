@@ -2,8 +2,10 @@ use std::sync::Arc;
 
 use nopsy_common::AllowAllGuardrail;
 use nopsy_gateway::catalog::CatalogRouter;
-use nopsy_gateway::config::{GatewayConfig, load_keys, load_models};
+use nopsy_gateway::config::{GatewayConfig, load_keys};
 use nopsy_gateway::endpoints::StaticEndpointRouter;
+use nopsy_gateway::health::{HealthTable, system_clock};
+use nopsy_gateway::health_router::HealthAwareEndpointRouter;
 use nopsy_gateway::keystore::StaticKeyStore;
 use nopsy_gateway::quota::ValkeyQuotaLimiter;
 use nopsy_gateway::reload::watch_file;
@@ -27,12 +29,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(n) => tracing::info!(keys = n, "keys reloaded"),
         Err(e) => tracing::warn!(error = %e, "keys reload failed; keeping previous table"),
     })?;
-    let mut state = AppState::new(
-        keys.clone(),
-        Arc::new(CatalogRouter::new(load_models(&cfg.models_file)?)),
-        Arc::new(StaticEndpointRouter::new(cfg.endpoint_table())),
-        Arc::new(AllowAllGuardrail),
+    let _health_tasks;
+    let endpoints: Arc<dyn nopsy_common::EndpointRouter> = if cfg.health_routing {
+        let url = cfg.valkey_url.as_deref().ok_or("health_routing requires valkey_url")?;
+        let table = Arc::new(HealthTable::new(system_clock()));
+        _health_tasks = nopsy_gateway::valkey_sync::spawn(url, table.clone()).await?;
+        Arc::new(HealthAwareEndpointRouter::new(table))
+    } else {
+        Arc::new(StaticEndpointRouter::new(cfg.endpoint_table()))
+    };
+    let catalog = Arc::new(CatalogRouter::new(vec![]));
+    let (models_path, virtual_path) = (
+        std::path::PathBuf::from(&cfg.models_file),
+        cfg.virtual_models_file.as_ref().map(std::path::PathBuf::from),
     );
+    catalog.reload_from(&models_path, virtual_path.as_deref())?;
+    let reload_catalog = {
+        let (c, m, v) = (catalog.clone(), models_path.clone(), virtual_path.clone());
+        move || match c.reload_from(&m, v.as_deref()) {
+            Ok(()) => tracing::info!("model catalog reloaded"),
+            Err(e) => tracing::warn!(error = %e, "model catalog reload failed; keeping previous table"),
+        }
+    };
+    let _models_watcher = watch_file(&models_path, reload_catalog.clone())?;
+    let _virtual_watcher = virtual_path
+        .as_ref()
+        .map(|p| watch_file(p, reload_catalog))
+        .transpose()?;
+    let mut state = AppState::new(keys.clone(), catalog, endpoints, Arc::new(AllowAllGuardrail));
     let (k, p) = (keys.clone(), keys_path.clone());
     tokio::spawn(async move {
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).expect("SIGHUP handler");

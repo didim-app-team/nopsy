@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/nopsy-common", "crates/nopsy-gateway"]
+members = ["crates/nopsy-common", "crates/nopsy-gateway", "crates/nopsy-proto", "crates/nopsy-telemetry"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ rust-version = "1.94"
 
 [workspace.dependencies]
 nopsy-common = { path = "crates/nopsy-common" }
+nopsy-proto = { path = "crates/nopsy-proto" }
 arc-swap = "1"
 async-trait = "0.1"
 base64 = "0.22"
@@ -19,6 +20,7 @@ futures = "0.3"
 http = "1"
 http-body-util = "0.1"
 notify = "8"
+prost = "0.14"
 prometheus = { version = "0.14", default-features = false }
 redis = { version = "1", features = ["tokio-comp", "connection-manager"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "multipart", "rustls-tls"] }
@@ -29,6 +31,10 @@ serde_json = "1"
 serde_yaml = "0.9"
 sha2 = "0.10"
 thiserror = "2"
+tonic = "0.14"
+tonic-prost = "0.14"
+tonic-prost-build = "0.14"
+protoc-bin-vendored = "3"
 time = { version = "0.3", features = ["formatting"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1"

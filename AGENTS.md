@@ -35,4 +35,4 @@ This file provides guidance to AI coding assistants (Claude Code, Codex, Gemini,
  
 ## 3. Status
  
-아키텍처 계약([ARCHITECTURE.md](ARCHITECTURE.md)) 및 마일스톤 계획([ROADMAP.md](ROADMAP.md)) 수립 완료 — **M1 (`nopsy-gateway` 코어) 구현 완료**, **M2 (telemetry·라우팅)** 진행 중. 실제 NPU 노드 배포·스모크는 보류(Mock·kind로 검증).
+아키텍처 계약([ARCHITECTURE.md](ARCHITECTURE.md)) 및 마일스톤 계획([ROADMAP.md](ROADMAP.md)) 수립 완료 — **M1 (`nopsy-gateway` 코어) 구현 완료**, **M2 (telemetry·헬스 라우팅·가상 모델·폴백) 구현 완료**, **M3 (가드레일·멀티모달 보안)** 진행 예정. 실제 NPU 노드 배포·스모크는 보류(Mock·kind로 검증).

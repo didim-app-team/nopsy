@@ -202,14 +202,15 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 }
 ```
 
-- **상태 전이 및 Staleness 계약 (`routing_state`)**:
+- **RSMD 필드 가용성과 판정 대체 규칙**: 벤더링한 `rbln_services.proto`(`crates/nopsy-proto`)의 `DeviceInfo`는 온도·전력·메모리·사용률·`err_status`만 제공하고 `p_state`·`rbln_npu_health` 필드가 없다. 해당 필드가 없는 RSMD 응답에서는 `p_state`·`rbln_npu_health`를 비워 두고(`null`), 판정을 ① `err_status == FAILED` 또는 목록 누락 → `fault`/`not_found`, ② 이벤트 스트림(`TDR_EVENT`·`CP_EVENT`·`RSD_HARD_RESET`), ③ 온도가 `throttle_temp_c`(기본 `85.0`) 이상이면 Thermal Throttling 상당(`DEGRADED`)으로 대체한다. `p_state`·`health`가 포함된 SDK proto로 교체되면 아래 전이 규칙이 그대로 우선 적용된다. 이 필드 가용성은 실제 RSMD로 검증해야 하며([ROADMAP.md](ROADMAP.md) §3 항목 9) 이벤트(`last_fault_event`)는 발생 후 `30s` 동안만 스냅샷에 실리고 이후는 복구 머신이 래치한다. 할당 디바이스를 하나도 식별하지 못한 Pod는 `DEGRADED`로 둔다.
+- **상태 전이 및 Staleness 계약 (`routing_state`)**: 즉시 판정(`classify`)과 복구 머신(`RecoveryMachine`)은 스냅샷 생산자인 `telemetry`가 수행하고, 스냅샷 경과 시간(Staleness)은 소비자인 `gateway`가 판정한다.
   - `HEALTHY` (`weight_multiplier = 1.0`): 할당된 모든 디바이스가 `P2`/`P4`/`P14`(Idle), `status`가 `ready` 또는 `busy`, `rbln_npu_health == 0`이며 스냅샷 경과 시간이 `<= 15s`.
   - `DEGRADED` (`weight_multiplier = 0.25`): 할당된 디바이스 중 하나 이상이 `P6`/`P10`(Thermal Throttling)이거나, `vllm_queue_waiting`이 소프트 임계치를 초과하거나, 스냅샷 경과 시간이 `15s < age <= 30s`(Heartbeat 지연).
   - `CIRCUIT_OPEN` (`weight_multiplier = 0.0`): 할당된 디바이스 중 하나라도 `P12`(System Abort/Hang), `status == fault|not_found`, `rbln_npu_health == 1`, `TDR_EVENT`·`CP_EVENT`·`RSD_HARD_RESET` 수신, 또는 스냅샷 경과 시간 `> 30s`/Valkey 키 만료 시 즉시 전환. 이후 연속 6회(`30s`) 정상 스냅샷(`P2`/`P4`/`P14` & `ready|busy` & `rbln_npu_health == 0`) 확인 시 `DEGRADED`를 거쳐 `HEALTHY`로 복귀.
 - **Prefix-Affinity(Sub-block 정렬) 및 KV 압박·핫스팟 방지 라우팅 규칙**:
   - KV 프리픽스 캐시가 없는 `embedding`·`rerank`(`--runner pooling`) 및 `audio_transcription` 태스크는 항상 `HEALTHY` 풀 내 **Least-Loaded (`vllm_queue_waiting + local_inflight` 최소)** 엔드포인트로 라우팅한다.
   - P/D 분리 모델(M6)은 `gateway`가 llm-d `InferencePool` 진입점으로 전달하고, 풀 내부 Pod 선택은 `--kv-events-config` 실시간 sub-block 캐시 이벤트를 구독하는 llm-d EPP에 위임한다(§3.10).
-  - AGG `chat` 태스크는 마지막 `user` 메시지 직전까지의 누적 프리픽스(`system` + `tools` 정규화 JSON + 이전 멀티턴 대화 텍스트; 이미지 바이트 제외)를 모델의 `sub_block_size` 토큰 경계로 내림 절삭(floor)한 구간이 `64` 바이트 이상일 때 `prefix_hash = fnv1a_64(aligned_prefix)` 기반 Bounded-Load Consistent Hashing으로 라우팅한다(`64` 바이트 미만은 **Least-Loaded**). 단 선택된 엔드포인트의 `vllm_kv_cache_usage_pct >= 90.0`이면 KV 퇴거(eviction) 스래싱을 막기 위해 차순위 `HEALTHY` 엔드포인트로 우회한다.
+  - AGG `chat` 태스크는 **대화 간 안정적인 앵커 프리픽스**(`tools` 정규화 JSON + 선두 `system`/`developer` 메시지 텍스트, 첫 `user`/`assistant` 메시지 이전까지; 이미지 바이트 제외)를 모델의 `sub_block_size` 토큰(`ApproxTokenEstimator` 기준 바이트/3) 경계로 내림 절삭(floor)한 구간이 `64` 바이트 이상일 때 `prefix_hash = fnv1a_64(aligned_prefix)` 기반 Bounded-Load 해싱(Rendezvous/HRW, 부하 상한 `ceil(1.25 × (총부하+1) / 엔드포인트 수)`)으로 라우팅한다. 턴마다 커지는 누적 대화 전체를 해싱하면 같은 대화의 다음 턴이 다른 Pod로 흩어져 prefix 캐시 재사용이 깨지므로, 모든 턴과 같은 시스템 프롬프트를 쓰는 대화가 공유하는 앵커만 해싱한다(`64` 바이트 미만, 즉 빈 시스템 프롬프트 등은 **Least-Loaded**). 선택된 엔드포인트의 `vllm_kv_cache_usage_pct >= 90.0`이거나 부하 상한을 넘으면 HRW 차순위 엔드포인트로 우회하고, 후보가 모두 그러하면 Least-Loaded로 폴백한다. 후보 풀은 `HEALTHY`가 하나라도 있으면 `HEALTHY`만, 없으면 `DEGRADED`만 쓴다(`CIRCUIT_OPEN`은 항상 제외).
 
 ### 3.6 컴파일 캐시 운영 계약 (`vllm-rbln` 네이티브 캐시)
 
@@ -220,14 +221,14 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 
 ### 3.7 `ModelRouter` 모델 카탈로그·가상 모델·규칙·폴백 계약
 
-- **설정 공급**: 실제 모델 카탈로그(`models`)는 `operator`가 `NopsyModel` CR로부터 생성하는 `ConfigMap`(`nopsy-model-catalog`, 키 `models.yaml`)이고, 가상 모델(`virtual_models`)은 운영자가 관리하는 `ConfigMap`(`nopsy-routing`, 키 `virtual_models.yaml`)이다. `gateway`는 두 파일을 `keys.yaml`과 같은 방식(`notify` + `ArcSwap`)으로 무중단 핫 리로드하며, 카탈로그에 없는 모델을 가리키는 가상 모델 타깃은 로드 시 거부한다. 아래 예시는 두 파일을 합쳐 보인 것이다.
+- **설정 공급**: 실제 모델 카탈로그(`models`)는 `operator`가 `NopsyModel` CR로부터 생성하는 `ConfigMap`(`nopsy-model-catalog`, 키 `models.yaml`)이고, 가상 모델은 운영자가 관리하는 `ConfigMap`(`nopsy-routing`, 키 `virtual_models.yaml`, 최상위 `virtual_models:` 목록)이다. `gateway`는 두 파일을 `keys.yaml`과 같은 방식(`notify` + `ArcSwap`)으로 무중단 핫 리로드하며, 카탈로그에 없는 모델을 가리키는 가상 모델 타깃은 로드 시 거부한다. 아래 예시는 두 파일을 합쳐 보인 것이다.
 - **태스크·모달리티 일치 검사**:
   - 모든 `models`와 `virtual_models`는 `task`(`chat` | `embedding` | `rerank` | `audio_transcription`, 기본 `chat`)를 가지며, `virtual_models`의 모든 `targets`는 동일한 `task`여야 한다(설정 로드 시 검증).
   - 호출된 HTTP 경로의 태스크와 모델 `task`가 다르거나, 요청에 포함된 입력 모달리티(`image`, `audio`)가 대상 모델의 `modalities`(기본 `[text]`)에 없으면 `400`(`code: "unsupported_task_or_modality"`)을 반환한다.
 - **해석 순서**:
   1. 요청 `model`이 실제 모델이면 그대로 사용하고, 가상 모델이면 `rules`를 위에서부터 평가해 **처음 일치한 규칙**의 `targets`를 쓴다. 일치하는 규칙이 없으면 `default_targets`를 쓴다.
   2. `targets` 중 요청 모달리티를 지원하지 않는 모델과 `max_model_len < 추정 입력 토큰(이미지 토큰 포함) + max_tokens`인 모델은 제외한다.
-  3. 남은 `targets`를 `tier`(기본 `0`) 오름차순으로 시도한다. 같은 `tier`에 여러 모델이 있으면 `weight`(기본 `1`) 비율로 하나를 고르고, 실패하면 다음 `tier`로 넘어간다.
+  3. 남은 `targets`를 `tier`(기본 `0`) 오름차순으로 시도한다. 같은 `tier`에 여러 모델이 있으면 `weight`(기본 `1`) 비율로 하나를 고르고(요청 ID 해시 기반이라 같은 요청은 항상 같은 결과), 실패하면 다음 `tier`로 넘어간다. 후보 수는 `max_fallback_attempts + 1`개로 제한된다. `max_model_len` 필터는 가상 모델 타깃에만 적용한다(실제 모델 직접 지정 시 `vllm`이 판정). 필터 후 타깃이 남지 않으면 `400`(`context_length_exceeded`).
 - **규칙 조건 (모두 AND, 생략 시 무조건 일치)**: `min_input_tokens`, `max_input_tokens`(`TokenEstimator` 기준), `has_tools`, `has_images`, `tenant_ids`, `route_hint`(요청 헤더 `x-nopsy-route-hint` 값과 일치).
 - **폴백 트리거**: 대상 모델의 모든 엔드포인트가 `CIRCUIT_OPEN`, 업스트림 연결 실패·타임아웃, 응답 헤더 전 `429`/`5xx`. `4xx`(`429` 제외)는 폴백하지 않고 그대로 반환한다. 시도 횟수는 `max_fallback_attempts`(기본 `2`)로 제한한다.
 - **쿼터·캐시와의 관계**:
