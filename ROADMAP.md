@@ -84,7 +84,7 @@
   - **Verify**: 계획과 다른 카드가 할당된 `ResourceClaim` 픽스처 → 불일치 조건 기록, 예측과 실측 합성 지표 → 성적표 판정(통과/경고) 테이블 테스트, KV 포화·선점 급증 시 "한계 근접" 경고(사용률 100%를 정상으로 판정하지 않음).
 - **Step 7.5 조각화 방지·무중단 재배치**: ① 예방: 플래너가 이미 일부 쓰이는 카드를 먼저 채우고(best-fit) 큰 그룹(4칩)이 들어갈 빈 카드를 남기는 후보에 가점한다. ② 조각모음: 큰 모델이 후보 없음으로 대기 중이고 이동으로 해소될 수 있을 때만, **새 위치에 먼저 띄워 Ready가 된 뒤 옛 Pod를 비우는(make-before-break)** 방식으로 이동 계획을 만든다(대상 CR의 `spec.placement` 변경 → 기존 Warm-up·롤아웃 경로 재사용, 컴파일 캐시 PVC 재사용). 게이트웨이는 헬스 기반 라우팅으로 이동 중에도 살아 있는 Pod로 보낸다. ③ 안전장치: 동시 이동 수 상한, 모델별 최소 가용 replica 보장, 이동용 여유 장치가 없으면 이동하지 않음, 이동 이득(배치 가능해지는 대기 모델)이 없으면 실행하지 않음, 관리자 비활성 스위치.
   - **Verify**: 1칩 모델이 카드 4장에 흩어진 재고 + 4칩 모델 대기 픽스처 → 이동 계획 생성(이동 수 최소, 최소 가용 replica 유지), 이득 없음·여유 없음·상한 초과 시 계획 없음, 예방 규칙으로 같은 요청 순서에서 흩어짐이 줄어드는지 비교 테스트, Mock API 서버로 새 위치 Ready 전에는 옛 Pod 유지.
-- **착수 전 확인(Rebellions)**: §3 항목 11.
+- **하드웨어 사실(조사 결과)**: §3 항목 11.
 
 ---
 
@@ -113,10 +113,12 @@
    - 벤더링 `rbln_services.proto`에 `p_state`·`rbln_npu_health`가 있는지(ARCHITECTURE.md §3.5 대체 규칙 적용 여부), DRA 모드 `PodResourcesLister`의 `dynamic_resources[].claim_resources[].cdi_devices[].name`이 RSMD `Device.uuid`/`name`과 매칭되는 형태인지, Rebel100(`RBLN-CR13`) `dev_id` 값을 실장비에서 확인한다.
 10. **OTLP 직접 익스포트 보류 (M2.1)**:
    - `telemetry`는 Prometheus `/metrics`만 구현한다. OTLP는 OTel Collector의 Prometheus receiver 스크랩으로 대체하며, 직접 OTLP push가 필요해지면 추가한다.
-11. **자동 배치 플래너 착수 전 하드웨어 확인 (M7 착수 전)**:
-   - Rebellions DRA 드라이버 `ResourceSlice`가 **카드 식별 속성**(같은 카드의 칩 4개를 묶을 수 있는 값)과 장치 메모리를 게시하는지. 없으면 `pcieRoot`·NUMA로 대체 가능한지.
-   - ATOM-Max에서 칩 1개·2개 RSD 그룹 인스턴스의 실제 성능과, 한 카드를 여러 Pod가 나눠 쓰는 구성의 지원 여부(공식 문서는 CA25 카드의 장치 4개를 같은 RSD 그룹·컨테이너에 두도록 권고). 칩 하나를 여러 `vllm-rbln` 프로세스가 공유하는 구성은 미지원으로 간주한다.
-   - `vllm-rbln`이 ATOM에서 지원하는 가중치 dtype(스펙시트의 INT4 TOPS와 별개로 실제 양자화 경로)과 KV 캐시 메모리 산정식(`gpuMemoryUtilization`·`kvcache_num_blocks`).
-   - Rebel100(`RBLN-CR13`) 카드 메모리와 카드 간 `rbln-ccl` 배치 규칙.
-   - (7.4) RSMD 또는 `rbln-smi`가 칩 간·카드 간 인터커넥트 지표(대역폭·지연·오류)를 제공하는지. 없으면 Warm-up 부하 측정 비교로 대체한다.
-   - (7.5) 컴파일 캐시 재사용 조건: 캐시 키에 장치 수·NPU 종류만 들어가고 특정 카드·노드 번호는 들어가지 않는지(다른 카드로 옮겨도 Cold Compile 없이 재사용되는지), RSD 그룹 `group_id` 재구성 제약.
+11. **자동 배치 플래너 하드웨어 사실 확인 (M7, 2026-12 조사 완료 — docs.rbln.ai)**:
+   - 카드 식별: DRA `ResourceSlice`(노드당 1개, pool = 노드 이름) 장치 속성 `npu.rebellions.ai/sid`("Card/board identifier"). CEL은 `device.attributes["npu.rebellions.ai"].sid`. 장치 메모리는 `capacity["npu.rebellions.ai"].memory`. 표준 속성 `resource.kubernetes.io/pcieRoot`·`numaNode`도 게시.
+   - 카드 구성: `RBLN-CA25`는 카드당 장치 4개(카드 64 GB → 장치당 16 GB), 다른 ATOM과 `RBLN-CR13`은 카드당 장치 1개.
+   - 카드 분할: 공식 권고는 "CA25 카드의 장치 4개를 같은 RSD 그룹·같은 컨테이너에 둘 것(카드를 두 워크로드로 나누지 말 것)". → 사양표 `allowCardSplit` 기본 `false`(CA25는 4·8·16칩 그룹만), 관리자가 켜야 1·2칩 그룹 허용.
+   - 칩 공유: DRA 드라이버에 SR-IOV VF 장치 클래스(`npu-vf1.rebellions.ai`, `npu-vf4.rebellions.ai`, Device Config Manager로 노드 사전 분할)가 있으나 `vllm-rbln` 서빙 지원·대상 제품이 문서로 확인되지 않아 **플래너 대상에서 제외**(향후 항목).
+   - 가중치 dtype: 장치 연산은 `float16`·`bfloat16`, INT8 가중치(W8A16)는 모든 RBLN NPU, W8A8(FP8)은 fp8 커널이 있는 Rebel100만.
+   - 컴파일 캐시: 키는 서빙 설정(`max_model_len`·`block_size`·`max_num_seqs`·`max_num_batched_tokens`)·`num_devices_per_local_rank`·`gpu_memory_utilization`·가중치 식별자·컴파일러 major.minor·NPU 종류. `optimum_overrides.device`(장치 번호)는 제외 → **다른 카드로 옮겨도 재사용**(7.5 재배치 전제 성립).
+   - 인터커넥트: RSMD에 실시간 칩·카드 간 대역폭·지연 지표는 없다(`RblnListTopology`는 NUMA·RSD 그룹·PCIe 링크 속도/폭만). `rbln-smi --topo` 거리 행렬(같은 카드 4, 다른 카드·NUMA 8)과 `rblnBandwidthLatencyTest`(CA25 P2P 약 59 GB/s, 2.24 µs)는 정적·수동 도구 → 7.4는 Warm-up 부하 측정 비교로 추정.
+   - 남은 미확인: `RBLN-CR13`·`RBLN-CA22` 장치 메모리 실측값(슬라이스 `capacity`가 우선, 없으면 관리자 사양표), `sid`의 클러스터 내 유일성(보드 시리얼로 가정).

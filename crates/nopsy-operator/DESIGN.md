@@ -62,6 +62,24 @@
 - 조정: 역할마다 `plan`을 따로 돌려 Warm-up→롤아웃을 독립 진행하고 `plan::merge`로 status를 합친다(최악 단계 대표, `readyReplicas`는 역할 최소값). 라우터 리소스는 `DynamicObject` SSA로 적용한다. 카탈로그 항목에는 `pool_endpoint`(기본 `http://<cr>-gateway-istio.<ns>.svc.cluster.local:80`, `router.endpointUrl`로 재정의)가 들어가 게이트웨이가 풀을 논리 엔드포인트로 쓴다.
 - 이미지 태그·EPP 플래그·플러그인 구성은 Rebellions `coding-assistant-stack` 기준 설계에서 가져온 **가정**이며 실제 클러스터에서 검증되지 않았다.
 
+## 자동 배치 (M7)
+
+`spec.placement.mode: auto`일 때만 동작한다(생략·`manual`은 기존 경로 그대로, 골든 불변).
+
+| 모듈 | 책임 |
+|------|------|
+| `inventory` | 순수 함수. `ResourceSlice` 목록 + 제품 사양표 → 노드 → 카드 → 장치 재고. 카드는 `npu.rebellions.ai/sid`, 메모리는 `capacity["npu.rebellions.ai"].memory`(없으면 사양표). 할당 중인 장치는 `ResourceClaim.status.allocation`(`pool`=노드, `device`)으로 표시하고, 생성 claim의 라벨 `nopsy.ai/placement-instance=<ns>.<cr>`로 소유 모델을 안다. 사양표에 없는 제품·드라이버는 제외하고 경고 |
+| `planner` | 순수 함수. `(제품, 모델 프로파일, 목표, 재고, 자기 인스턴스)` → 후보(순위). 그룹 크기는 2의 거듭제곱(ATOM RSD 1..32, CR13 `vllm` TP, CR13 `transformers` 1). 사양표 `allowCardSplit: false`(CA25 기본)면 카드당 장치 수의 배수만. 메모리 `가중치 + KV(maxModelLen × minConcurrentSeqs) ≤ 장치 메모리 × 그룹 × 0.9`. 카드 안 그룹은 best-fit(일부 쓰인 카드 먼저), 카드를 넘는 그룹은 같은 노드의 빈 카드만. 순위: `throughput` = replica 많은 순 → 작은 그룹 → 남는 빈 카드 많은 순, `latency` = 카드 안 그룹 우선 → 큰 그룹 → replica → 빈 카드 |
+| `placement` | 순수 함수. 후보 → 유효 spec(`devicesPerReplica`·`replicas`·CR13 `tensor`)과 렌더 힌트(`Placed`: 카드 고정 CEL `sid in [...]`, 같은 카드 `matchAttribute`, 노드 `nodeAffinity`, 리비전 어노테이션, claim 라벨). Warm-up 실패 시 다음 후보(상한 3), 소진 시 `Degraded` |
+| `verify` | 순수 함수. ① 할당 검증(실제 claim 장치가 계획 카드·노드·그룹 크기와 일치), ② 성적표(vLLM `/metrics`의 KV 사용률·선점·실행 중 시퀀스·TTFT/ITL p95 + Warm-up 측정 → `Pass`/`Warn`/`Unknown`과 근거). 사용률 100%·KV 포화는 정상으로 보지 않는다 |
+| `defrag` | 순수 함수. 대기 중인 `auto` 모델이 후보 없음일 때, 같은 노드의 이동 가능 모델 그룹을 다른 카드로 옮겨 카드를 비우는 최소 이동 계획. 안전장치: 비활성 스위치, 이동 수 상한, 이동 중 모델 1개, 이득(대기 모델이 배치 가능) 없으면 계획 없음 |
+| `metrics` | operator `/metrics`(`NOPSY_OPERATOR_METRICS_ADDR`, 기본 `0.0.0.0:9090`): `nopsy_placement_*` 게이지 |
+
+- 조정 흐름: `status.placement.specKey`(spec 지문)가 같고 후보가 있으면 재계획하지 않는다(흔들림 방지). 다르면 재고를 다시 읽어 계획한다. 후보가 없으면 `Pending` + 사유, 재고 변화를 기다리며 30s 후 재조정하고 `defrag`를 시도한다.
+- `auto` Deployment는 `maxSurge 1, maxUnavailable 0`(새 Pod Ready 후 옛 Pod 제거, make-before-break). 카드 고정은 spec 해시에 넣지 않으므로 재배치는 Warm-up 없이 롤아웃만 일으킨다(컴파일 캐시 키에 장치 번호가 없다는 공식 문서 근거).
+- 재배치 요청은 대상 CR의 어노테이션 `nopsy.ai/placement-move`(`{"revision":n,"cards":[...],"nodes":[...]}`)로 전달해 status 경쟁을 피한다. 대상 CR은 리비전이 커지면 핀을 채택하고 롤아웃이 끝나면 `moving`을 해제한다.
+- Warm-up 측정: `task: chat`이면 Warm-up 스크립트가 서버 기동 후 짧은 스트리밍 요청 1회로 TTFB·전체 시간을 재서 종료 메시지(`/dev/termination-log`)에 `ttft_ms=… itl_ms=…`로 남긴다. operator는 Job Pod의 종료 메시지를 읽는다.
+
 ## 가정·한계
 
 - Warm-up `Job`은 서빙과 같은 이미지·인자로 서버를 띄워 `/health`가 응답하면(= 컴파일·warm-up 완료) 서버를 종료하고 성공 종료한다.
