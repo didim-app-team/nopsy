@@ -3,9 +3,50 @@ import { adminApi, type Schemas } from "../api/client";
 import { ErrorBanner } from "../components/ErrorBanner";
 import { PageHeader } from "../components/PageHeader";
 
+type ProductSpec = Schemas["ProductSpecSchema"];
+
+const WEIGHT_DTYPES = ["fp16", "bf16", "int8", "fp8"] as const;
+
+function cloneProducts(items: ProductSpec[]): ProductSpec[] {
+  return items.map((p) => ({
+    product: p.product,
+    devicesPerCard: p.devicesPerCard,
+    deviceMemoryGib: p.deviceMemoryGib,
+    allowCardSplit: Boolean(p.allowCardSplit),
+    dtypes: [...p.dtypes],
+  }));
+}
+
+function isPowerOfTwo(n: number): boolean {
+  return Number.isInteger(n) && n >= 1 && (n & (n - 1)) === 0;
+}
+
+function validateProducts(items: ProductSpec[]): string | null {
+  const seen = new Set<string>();
+  for (let i = 0; i < items.length; i += 1) {
+    const s = items[i];
+    const name = s.product.trim();
+    if (!name) return `행 ${i + 1}: 제품명을 입력하세요`;
+    if (seen.has(name)) return `행 ${i + 1}: 중복된 제품명(${name})입니다`;
+    seen.add(name);
+    if (!isPowerOfTwo(s.devicesPerCard)) {
+      return `${name}: 카드당 장치 수는 1 이상의 2의 거듭제곱이어야 합니다`;
+    }
+    if (!Number.isFinite(s.deviceMemoryGib) || s.deviceMemoryGib <= 0) {
+      return `${name}: 장치 메모리(GiB)는 0보다 커야 합니다`;
+    }
+    if (!s.dtypes || s.dtypes.length === 0) {
+      return `${name}: 최소 1개 이상의 dtype을 선택하세요`;
+    }
+  }
+  return null;
+}
+
 export function OpsView() {
   const [gwConfig, setGwConfig] = useState<Schemas["GatewayConfigResponse"] | null>(null);
   const [specsResp, setSpecsResp] = useState<Schemas["PlacementSpecsResponse"] | null>(null);
+  const [editorMode, setEditorMode] = useState<"form" | "json">("form");
+  const [products, setProducts] = useState<ProductSpec[]>([]);
   const [specsJson, setSpecsJson] = useState("[]");
   const [specsBaseline, setSpecsBaseline] = useState("[]");
   const [defragResp, setDefragResp] = useState<Schemas["PlacementDefragResponse"] | null>(null);
@@ -25,13 +66,11 @@ export function OpsView() {
       ]);
       setGwConfig(gw);
       setSpecsResp(sp);
-      const initialSpecs = JSON.stringify(
-        sp.overrides.length > 0 ? sp.overrides : sp.effective,
-        null,
-        2,
-      );
-      setSpecsJson(initialSpecs);
-      setSpecsBaseline(initialSpecs);
+      const initialItems = cloneProducts(sp.overrides.length > 0 ? sp.overrides : sp.effective);
+      const initialJson = JSON.stringify(initialItems, null, 2);
+      setProducts(initialItems);
+      setSpecsJson(initialJson);
+      setSpecsBaseline(initialJson);
       setDefragResp(df);
       setEnabled(df.defrag.enabled);
       setMaxMoves(String(df.defrag.maxMoves));
@@ -45,35 +84,101 @@ export function OpsView() {
     void load();
   }, []);
 
+  const formError = useMemo(() => validateProducts(products), [products]);
+
   const parsedSpecs = useMemo(() => {
     try {
       const value: unknown = JSON.parse(specsJson);
       if (!Array.isArray(value)) return { products: null, error: "최상위는 배열이어야 합니다" };
-      return { products: value as Schemas["ProductSpecSchema"][], error: null };
+      return { products: value as ProductSpec[], error: null };
     } catch (err) {
       return { products: null, error: `JSON 오류: ${String(err)}` };
     }
   }, [specsJson]);
-  const specsDirty = specsJson !== specsBaseline;
+
+  const currentSerialized = editorMode === "form" ? JSON.stringify(products, null, 2) : specsJson;
+  const specsDirty = currentSerialized !== specsBaseline;
   const overrideCount = specsResp?.overrides?.length ?? 0;
+
+  const activeProducts = editorMode === "form" ? (formError ? null : products) : parsedSpecs.products;
+  const activeStatusError = editorMode === "form" ? formError : parsedSpecs.error;
+
+  const switchMode = (next: "form" | "json") => {
+    if (next === editorMode) return;
+    if (next === "json") {
+      setSpecsJson(JSON.stringify(products, null, 2));
+      setEditorMode("json");
+    } else if (parsedSpecs.products) {
+      setProducts(cloneProducts(parsedSpecs.products));
+      setEditorMode("form");
+    }
+  };
 
   const formatSpecs = () => {
     if (parsedSpecs.products) setSpecsJson(JSON.stringify(parsedSpecs.products, null, 2));
+  };
+
+  const loadDefaults = () => {
+    const defs = cloneProducts(specsResp?.defaults ?? []);
+    setProducts(defs);
+    setSpecsJson(JSON.stringify(defs, null, 2));
+  };
+
+  const revertSpecs = () => {
+    try {
+      const base = JSON.parse(specsBaseline) as ProductSpec[];
+      setProducts(cloneProducts(base));
+    } catch {
+      // baseline is always serialized from valid items
+    }
+    setSpecsJson(specsBaseline);
+  };
+
+  const updateRow = (idx: number, patch: Partial<ProductSpec>) => {
+    setProducts((prev) => prev.map((row, i) => (i === idx ? { ...row, ...patch } : row)));
+  };
+
+  const toggleDtype = (idx: number, dt: string, checked: boolean) => {
+    setProducts((prev) =>
+      prev.map((row, i) => {
+        if (i !== idx) return row;
+        const next = checked
+          ? row.dtypes.includes(dt)
+            ? row.dtypes
+            : [...row.dtypes, dt]
+          : row.dtypes.filter((x) => x !== dt);
+        return { ...row, dtypes: next };
+      }),
+    );
+  };
+
+  const addProductRow = () => {
+    setProducts((prev) => [
+      ...prev,
+      {
+        product: "",
+        devicesPerCard: 1,
+        deviceMemoryGib: 16,
+        allowCardSplit: false,
+        dtypes: ["bf16"],
+      },
+    ]);
+  };
+
+  const removeProductRow = (idx: number) => {
+    setProducts((prev) => prev.filter((_, i) => i !== idx));
   };
 
   const saveSpecs = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
     setSavedMsg(null);
-    let parsed: Schemas["ProductSpecSchema"][];
-    try {
-      parsed = JSON.parse(specsJson) as Schemas["ProductSpecSchema"][];
-    } catch (parseErr) {
-      setError(`사양표 JSON 오류: ${String(parseErr)}`);
+    if (!activeProducts || activeStatusError) {
+      setError(activeStatusError ?? "사양표 입력을 확인하세요.");
       return;
     }
     try {
-      const res = await adminApi.putPlacementSpecs({ products: parsed }, specsResp?.resource_version);
+      const res = await adminApi.putPlacementSpecs({ products: activeProducts }, specsResp?.resource_version);
       setSpecsResp(res);
       setSavedMsg("배치 제품 사양표(products.yaml)가 갱신되었습니다.");
       await load();
@@ -178,28 +283,148 @@ export function OpsView() {
               <h3>가속기 제품 사양표 (nopsy-placement-specs / products.yaml)</h3>
               <p className="muted">resourceVersion: {specsResp?.resource_version ?? "-"}</p>
             </div>
-            {specsDirty && <span className="badge badge-warn">저장되지 않은 변경</span>}
+            <div className="btn-group">
+              {specsDirty && <span className="badge badge-warn">저장되지 않은 변경</span>}
+              <div className="segmented" role="group" aria-label="사양표 편집 방식">
+                <button
+                  type="button"
+                  className={`segmented-btn${editorMode === "form" ? " segmented-btn-active" : ""}`}
+                  disabled={editorMode === "json" && parsedSpecs.error !== null}
+                  onClick={() => switchMode("form")}
+                >
+                  폼 편집
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-btn${editorMode === "json" ? " segmented-btn-active" : ""}`}
+                  onClick={() => switchMode("json")}
+                >
+                  JSON 편집
+                </button>
+              </div>
+            </div>
           </div>
 
           <div className="specs-layout">
-            <label>
-              <span className="row-between">
-                products JSON
+            <div>
+              <div className="row-between" style={{ marginBottom: "0.5rem" }}>
+                <span className="action-group-label">
+                  {editorMode === "form" ? "제품 사양 편집 (폼)" : "products JSON"}
+                </span>
                 <span
                   role="status"
-                  className={parsedSpecs.error ? "json-status json-status-error" : "json-status json-status-ok"}
+                  className={activeStatusError ? "json-status json-status-error" : "json-status json-status-ok"}
                 >
-                  {parsedSpecs.error ?? `유효한 JSON · 제품 ${parsedSpecs.products?.length ?? 0}개`}
+                  {activeStatusError ??
+                    (editorMode === "form"
+                      ? `유효한 사양표 · 제품 ${products.length}개`
+                      : `유효한 JSON · 제품 ${parsedSpecs.products?.length ?? 0}개`)}
                 </span>
-              </span>
-              <textarea
-                rows={18}
-                spellCheck={false}
-                className="code-editor"
-                value={specsJson}
-                onChange={(e) => setSpecsJson(e.target.value)}
-              />
-            </label>
+              </div>
+
+              {editorMode === "form" ? (
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.65rem" }}>
+                  {products.map((row, idx) => (
+                    <div key={idx} className="subcard" style={{ margin: 0 }}>
+                      <div className="form-grid">
+                        <label>
+                          제품명
+                          <input
+                            aria-label={`제품명 ${idx}`}
+                            placeholder="예: RBLN-CR13"
+                            value={row.product}
+                            onChange={(e) => updateRow(idx, { product: e.target.value })}
+                          />
+                        </label>
+                        <label>
+                          카드당 장치 수
+                          <input
+                            aria-label={`카드당 장치 수 ${idx}`}
+                            type="number"
+                            min={1}
+                            value={row.devicesPerCard}
+                            onChange={(e) =>
+                              updateRow(idx, {
+                                devicesPerCard: e.target.value === "" ? 0 : Number(e.target.value),
+                              })
+                            }
+                          />
+                        </label>
+                        <label>
+                          장치 메모리 (GiB)
+                          <input
+                            aria-label={`장치 메모리 GiB ${idx}`}
+                            type="number"
+                            step="any"
+                            min={1}
+                            value={row.deviceMemoryGib}
+                            onChange={(e) =>
+                              updateRow(idx, {
+                                deviceMemoryGib: e.target.value === "" ? 0 : Number(e.target.value),
+                              })
+                            }
+                          />
+                        </label>
+                      </div>
+                      <div className="row-between" style={{ marginTop: "0.6rem", flexWrap: "wrap" }}>
+                        <div className="action-bar">
+                          <label className="checkbox-label">
+                            <input
+                              aria-label={`카드 분할 허용 ${idx}`}
+                              type="checkbox"
+                              checked={Boolean(row.allowCardSplit)}
+                              onChange={(e) => updateRow(idx, { allowCardSplit: e.target.checked })}
+                            />
+                            카드 분할 허용
+                          </label>
+                          <span className="muted" style={{ marginLeft: "0.35rem" }}>
+                            dtypes:
+                          </span>
+                          {WEIGHT_DTYPES.map((dt) => (
+                            <label key={dt} className="checkbox-label">
+                              <input
+                                aria-label={`dtype ${idx} ${dt}`}
+                                type="checkbox"
+                                checked={row.dtypes.includes(dt)}
+                                onChange={(e) => toggleDtype(idx, dt, e.target.checked)}
+                              />
+                              {dt}
+                            </label>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          className="btn-danger"
+                          aria-label={`제품 제거 ${idx}`}
+                          onClick={() => removeProductRow(idx)}
+                        >
+                          제거
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                  <div>
+                    <button type="button" className="btn-secondary" onClick={addProductRow}>
+                      + 제품 추가
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <label>
+                  <span className="muted" style={{ position: "absolute", left: "-9999px" }}>
+                    products JSON
+                  </span>
+                  <textarea
+                    aria-label="products JSON"
+                    rows={18}
+                    spellCheck={false}
+                    className="code-editor"
+                    value={specsJson}
+                    onChange={(e) => setSpecsJson(e.target.value)}
+                  />
+                </label>
+              )}
+            </div>
 
             <div>
               <span className="action-group-label">현재 적용 사양 (effective)</span>
@@ -230,24 +455,22 @@ export function OpsView() {
 
           <div className="editor-footer">
             <div className="btn-group">
-              <button type="button" className="btn-ghost" onClick={formatSpecs} disabled={!parsedSpecs.products}>
-                JSON 정렬
-              </button>
-              <button
-                type="button"
-                className="btn-ghost"
-                onClick={() => setSpecsJson(JSON.stringify(specsResp?.defaults ?? [], null, 2))}
-              >
+              {editorMode === "json" && (
+                <button type="button" className="btn-ghost" onClick={formatSpecs} disabled={!parsedSpecs.products}>
+                  JSON 정렬
+                </button>
+              )}
+              <button type="button" className="btn-ghost" onClick={loadDefaults}>
                 기본값 불러오기
               </button>
             </div>
             <div className="btn-group">
               {specsDirty && (
-                <button type="button" className="btn-ghost" onClick={() => setSpecsJson(specsBaseline)}>
+                <button type="button" className="btn-ghost" onClick={revertSpecs}>
                   되돌리기
                 </button>
               )}
-              <button type="submit" className="btn-primary" disabled={!parsedSpecs.products}>
+              <button type="submit" className="btn-primary" disabled={!activeProducts || activeStatusError !== null}>
                 사양표 저장
               </button>
             </div>

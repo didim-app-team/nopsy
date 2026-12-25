@@ -310,6 +310,15 @@ describe("Nopsy Admin Console SPA", () => {
           effective: [ca25],
         });
       }
+      if (url === "/api/admin/v1/placement/specs" && method === "PUT") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        return Response.json({
+          resource_version: "rv-specs-2",
+          defaults: [],
+          overrides: body.products ?? [],
+          effective: body.products ?? [],
+        });
+      }
       if (url === "/api/admin/v1/placement/defrag" && method === "GET") {
         return Response.json({
           resource_version: "rv-specs-1",
@@ -402,6 +411,23 @@ describe("Nopsy Admin Console SPA", () => {
           ],
         });
       }
+      if (url === "/api/admin/v1/models" && method === "POST") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(
+          JSON.stringify({
+            model: {
+              name: body.name,
+              namespace: "nopsy-serving",
+              resource_version: "rv-m-2",
+              annotations: {},
+              in_catalog: false,
+              spec: body.spec,
+              status: { phase: "Pending", readyReplicas: 0, conditions: [] },
+            },
+          }),
+          { status: 201, headers: { "content-type": "application/json" } },
+        );
+      }
       return Response.json({});
     });
   }
@@ -467,24 +493,80 @@ describe("Nopsy Admin Console SPA", () => {
     expect(deleteBtn).toBeEnabled();
   });
 
-  it("opens the model spec editor panel with live JSON validation and replicas=0 guard", async () => {
+  it("configures vLLM engine options via structured form with live validation, extraArgs guard, JSON mode sync, and replicas=0 guard", async () => {
     mockDefaultApi();
     window.sessionStorage.setItem(SESSION_TOKEN_KEY, "adm_valid");
     const user = userEvent.setup();
     render(<App />);
 
     await user.click(await screen.findByRole("button", { name: /^모델$/i }));
-    await user.click(await screen.findByRole("button", { name: /스펙 편집/i }));
+    const editor = await screen.findByRole("region", { name: /모델 스펙 편집기/i });
 
-    const editor = screen.getByRole("region", { name: /모델 스펙 편집기/i });
+    // 1) 기본 모드는 전용 폼 편집: CR13 + vllm 선택 시 병렬화·KV 캐시·extraArgs 입력 및 실시간 검증
+    await user.type(within(editor).getByLabelText(/CR 이름/i), "llama3-70b");
+    await user.selectOptions(within(editor).getByLabelText(/NPU 제품/i), "RBLN-CR13");
+    await user.selectOptions(within(editor).getByLabelText(/실행 백엔드/i), "vllm");
+
+    const devicesInput = within(editor).getByLabelText(/레플리카당 장치 수/i);
+    await user.clear(devicesInput);
+    await user.type(devicesInput, "4");
+
+    // 초기 병렬화(1×1×1 = 1) != 장치 수(4) -> 검증 실패로 생성 버튼 비활성
+    const createBtn = within(editor).getByRole("button", { name: /CR 생성/i });
+    expect(within(editor).getByRole("status")).toHaveTextContent(/병렬화/);
+    expect(createBtn).toBeDisabled();
+
+    // 텐서 병렬 = 4로 맞추면 유효해짐
+    const tpInput = within(editor).getByLabelText(/텐서 병렬/i);
+    await user.clear(tpInput);
+    await user.type(tpInput, "4");
+    expect(within(editor).getByRole("status")).toHaveTextContent(/유효한 스펙/);
+    expect(createBtn).toBeEnabled();
+
+    // KV 캐시 FP8 + 메모리 이용률 + extraArgs 전용 플래그 중복 차단 확인
+    await user.selectOptions(within(editor).getByLabelText(/KV 데이터 타입/i), "fp8");
+    const utilInput = within(editor).getByLabelText(/NPU 메모리 이용률/i);
+    await user.clear(utilInput);
+    await user.type(utilInput, "0.85");
+
+    const extraInput = within(editor).getByLabelText(/추가 vLLM 인자/i);
+    await user.type(extraInput, "--tensor-parallel-size=2");
+    expect(within(editor).getByRole("status")).toHaveTextContent(/extraArgs/);
+    expect(createBtn).toBeDisabled();
+
+    await user.clear(extraInput);
+    await user.type(extraInput, "--enable-chunked-prefill --trust-remote-code");
+    expect(within(editor).getByRole("status")).toHaveTextContent(/유효한 스펙/);
+    expect(createBtn).toBeEnabled();
+
+    // CR 생성 제출 시 폼에서 설정한 vLLM 옵션이 그대로 API 본문에 실린다
+    await user.click(createBtn);
+    await waitFor(() => {
+      const postCall = fetchMock.mock.calls.find(
+        ([u, init]) => u === "/api/admin/v1/models" && (init?.method ?? "GET").toUpperCase() === "POST",
+      );
+      expect(postCall).toBeDefined();
+      const sent = JSON.parse(String(postCall?.[1]?.body ?? "{}"));
+      expect(sent.name).toBe("llama3-70b");
+      expect(sent.spec.npu.product).toBe("RBLN-CR13");
+      expect(sent.spec.npu.devicesPerReplica).toBe(4);
+      expect(sent.spec.engine.modelImpl).toBe("vllm");
+      expect(sent.spec.engine.parallelism).toEqual({ tensor: 4, pipeline: 1, data: 1 });
+      expect(sent.spec.engine.kvCache.dtype).toBe("fp8");
+      expect(sent.spec.engine.kvCache.gpuMemoryUtilization).toBeCloseTo(0.85);
+      expect(sent.spec.engine.extraArgs).toEqual(["--enable-chunked-prefill", "--trust-remote-code"]);
+    });
+
+    // 2) 기존 모델 수정 + JSON 편집 전환 및 replicas=0 확인 가드
+    await user.click(screen.getByRole("button", { name: /스펙 편집/i }));
     expect(within(editor).getByText(/모델 수정: exaone/)).toBeInTheDocument();
     expect(within(editor).getByText(/rv-m-1/)).toBeInTheDocument();
     expect(screen.getByTestId("model-card-exaone")).toHaveClass("card-editing");
 
+    await user.click(within(editor).getByRole("button", { name: /JSON 편집/i }));
     const textarea = within(editor).getByLabelText(/NopsyModelSpec JSON/i);
     const save = within(editor).getByRole("button", { name: /스펙 저장/i });
     expect(save).toBeEnabled();
-    expect(within(editor).queryByLabelText(/모델명 확인/i)).not.toBeInTheDocument();
 
     await user.clear(textarea);
     await user.type(textarea, "{{");
@@ -503,7 +585,7 @@ describe("Nopsy Admin Console SPA", () => {
     expect(within(editor).getByText(/새 NopsyModel 생성/)).toBeInTheDocument();
   });
 
-  it("edits the placement product spec table with effective preview, live JSON validation and defaults loader", async () => {
+  it("edits the placement product spec table via structured form and JSON mode with live validation and defaults loader", async () => {
     mockDefaultApi();
     window.sessionStorage.setItem(SESSION_TOKEN_KEY, "adm_valid");
     const user = userEvent.setup();
@@ -517,9 +599,25 @@ describe("Nopsy Admin Console SPA", () => {
     const preview = within(editor).getByRole("table", { name: /현재 적용 사양/i });
     expect(within(preview).getByText("RBLN-CA25")).toBeInTheDocument();
 
-    const textarea = within(editor).getByLabelText(/products JSON/i);
+    // 1) 폼 모드에서 카드당 장치 수를 3(2의 거듭제곱 아님)으로 바꾸면 즉시 검증 오류 및 저장 비활성
     const save = within(editor).getByRole("button", { name: /사양표 저장/i });
     expect(save).toBeEnabled();
+    const devPerCard = within(editor).getByLabelText("카드당 장치 수 0");
+    await user.clear(devPerCard);
+    await user.type(devPerCard, "3");
+    expect(within(editor).getByRole("status")).toHaveTextContent(/거듭제곱/);
+    expect(save).toBeDisabled();
+
+    // 기본값 불러오기 시 유효 복구 및 미저장 배지 표시
+    await user.click(within(editor).getByRole("button", { name: /기본값 불러오기/i }));
+    expect(within(editor).getByDisplayValue("RBLN-CR13")).toBeInTheDocument();
+    expect(within(editor).getByText(/저장되지 않은 변경/)).toBeInTheDocument();
+    expect(save).toBeEnabled();
+
+    // 2) JSON 편집 전환 시 원문 JSON 검증 동작 유지
+    await user.click(within(editor).getByRole("button", { name: /JSON 편집/i }));
+    const textarea = within(editor).getByLabelText(/products JSON/i);
+    expect((textarea as HTMLTextAreaElement).value).toContain("RBLN-CR13");
 
     await user.clear(textarea);
     await user.type(textarea, "{{");
@@ -530,11 +628,6 @@ describe("Nopsy Admin Console SPA", () => {
     await user.type(textarea, '{{"product": "x"}');
     expect(within(editor).getByRole("status")).toHaveTextContent(/배열/);
     expect(save).toBeDisabled();
-
-    await user.click(within(editor).getByRole("button", { name: /기본값 불러오기/i }));
-    expect((textarea as HTMLTextAreaElement).value).toContain("RBLN-CR13");
-    expect(within(editor).getByText(/저장되지 않은 변경/)).toBeInTheDocument();
-    expect(save).toBeEnabled();
   });
 
   it("lays out every screen with a page header and task-focused panels", async () => {

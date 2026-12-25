@@ -1,7 +1,7 @@
 //! 가속기 재고(M7.1): DRA `ResourceSlice`·`ResourceClaim` + 제품 사양표 → 노드 → 카드 → 장치.
 //! 순수 함수이며 K8s API를 호출하지 않는다(ARCHITECTURE.md §1.11, §3.10).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use k8s_openapi::api::resource::v1::{Device, ResourceClaim, ResourceSlice};
 use serde::{Deserialize, Serialize};
@@ -91,9 +91,13 @@ pub fn parse_and_validate_specs(yaml: &str) -> Result<Vec<ProductSpec>, Vec<Stri
 
 pub fn validate_specs(specs: &[ProductSpec]) -> Result<(), Vec<String>> {
     let mut errs = Vec::new();
+    let mut seen = BTreeSet::new();
     for (i, s) in specs.iter().enumerate() {
-        if s.product.trim().is_empty() {
+        let prod = s.product.trim();
+        if prod.is_empty() {
             errs.push(format!("products[{i}].product must not be empty"));
+        } else if !seen.insert(prod) {
+            errs.push(format!("products[{i}].product `{prod}` is duplicate"));
         }
         if s.devices_per_card == 0 || !s.devices_per_card.is_power_of_two() {
             errs.push(format!(
@@ -471,5 +475,13 @@ pub(crate) mod tests {
         assert_eq!(quantity_gib("1024Mi"), Some(1.0));
         assert_eq!(quantity_gib("1073741824"), Some(1.0));
         assert_eq!(quantity_gib("junk"), None);
+    }
+
+    #[test]
+    fn validate_specs_rejects_duplicate_product_names() {
+        let mut dup = builtin_specs();
+        dup.push(dup[0].clone());
+        let e = validate_specs(&dup).expect_err("중복 제품 거절").join(" | ");
+        assert!(e.contains("duplicate"), "{e}");
     }
 }

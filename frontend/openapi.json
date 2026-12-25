@@ -2177,7 +2177,16 @@
             "format": "int32",
             "minimum": 0
           },
-          "mmLimits": {},
+          "mmLimits": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NopsyMmLimitsSchema"
+              }
+            ]
+          },
           "modelImpl": {
             "type": [
               "string",
@@ -2212,7 +2221,16 @@
             ],
             "format": "float"
           },
-          "offload": {},
+          "offload": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/NopsyOffloadSchema"
+              }
+            ]
+          },
           "prefixCaching": {
             "type": [
               "boolean",
@@ -2233,6 +2251,31 @@
               "null"
             ],
             "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
+      "NopsyMmLimitsSchema": {
+        "type": "object",
+        "required": [
+          "maxImages",
+          "maxImageBytes",
+          "maxPixels"
+        ],
+        "properties": {
+          "maxImageBytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "maxImages": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "maxPixels": {
+            "type": "integer",
+            "format": "int64",
             "minimum": 0
           }
         }
@@ -2413,6 +2456,38 @@
           },
           "samePcieRoot": {
             "type": "boolean"
+          }
+        }
+      },
+      "NopsyOffloadSchema": {
+        "type": "object",
+        "properties": {
+          "cpuMaxGb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "rdsBufferSizeMb": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "rdsMaxChunks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "tier": {
+            "type": "string"
           }
         }
       },

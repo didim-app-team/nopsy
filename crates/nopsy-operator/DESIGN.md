@@ -7,7 +7,7 @@
 | 모듈 | 책임 |
 |------|------|
 | `crd` | `NopsyModel`(`nopsy.ai/v1alpha1`, Namespaced) spec/status 타입(`kube::CustomResource` + `schemars`). `crdgen` 서브커맨드가 CRD YAML을 출력한다 |
-| `validate` | 순수 함수 검증(제품×`modelImpl`×태스크×KV 규칙). 위반 사유 목록을 모두 반환한다(`phase: Invalid`의 `message`) |
+| `validate` | 순수 함수 검증(제품×`modelImpl`×태스크×KV 규칙·`extraArgs` 예약 플래그 중복 금지). 위반 사유 목록을 모두 반환한다(`phase: Invalid`의 `message`) |
 | `args` | 검증된 spec → `vllm serve` 인자·환경변수. **Warm-up `Job`과 `Deployment`가 같은 결과를 쓴다**(인자 동일성) |
 | `render` | 순수 함수 렌더러: `ResourceClaimTemplate`·PVC·Warm-up `Job`·`Deployment`·`Service`·카탈로그 항목. K8s 호출 없음 |
 | `hash` | `observedSpecHash = SHA256(image ‖ source ‖ npu ‖ engine ‖ task)` |
@@ -29,7 +29,7 @@
 | `kvCache.dtype: fp8` | `--kv-cache-dtype fp8` |
 | `kvCache.gpuMemoryUtilization` | `--gpu-memory-utilization` |
 | `offload.tier: cpu\|rds` | `--kv-transfer-config {"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}` + 환경변수(`LMCACHE_*`) |
-| `extraArgs` | 그대로 뒤에 덧붙임 |
+| `extraArgs` | 그대로 뒤에 덧붙임(빈 토큰 및 전용 필드가 관리하는 플래그 중복 지정은 `validate`에서 거절) |
 
 환경변수: `VLLM_CACHE_ROOT=/cache/vllm`, `HF_HOME=/cache/hf`(둘 다 RWX 컴파일 캐시 PVC `/cache`). LMCache는 `cpu`: `LMCACHE_LOCAL_CPU=true`·`LMCACHE_MAX_LOCAL_CPU_SIZE=<cpuMaxGb>`, `rds`: `LMCACHE_LOCAL_CPU=false`·`LMCACHE_STORAGE_PLUGINS=RDSBackend`·`LMCACHE_EXTRA_CONFIG={"rds_max_chunks":..,"rds_buffer_size":..}`.
 
@@ -69,7 +69,7 @@
 
 | 모듈 | 책임 |
 |------|------|
-| `inventory` | 순수 함수. `ResourceSlice`·`ResourceClaim` + 제품 사양표 → 노드 × 제품 → 카드(`sid`) → 장치. 메모리는 슬라이스 `capacity`가 우선, 없으면 사양표. `sid`가 없는 카드당 4칩 제품은 "카드 정렬 불가"로 제외하고 경고(카드당 1칩 제품은 장치 하나가 카드 하나). 사양표에 없는 제품은 제외·경고. 할당된 장치는 claim 라벨 `nopsy.ai/placement-instance=<ns>.<cr>`로 소유자를 알고 라벨이 없으면 `external:<ns>/<claim>`. 사양표 덮어쓰기: ConfigMap `nopsy-placement-specs`의 `products.yaml`(파싱 실패 시 내장값 유지) |
+| `inventory` | 순수 함수. `ResourceSlice`·`ResourceClaim` + 제품 사양표 → 노드 × 제품 → 카드(`sid`) → 장치. 메모리는 슬라이스 `capacity`가 우선, 없으면 사양표. `sid`가 없는 카드당 4칩 제품은 "카드 정렬 불가"로 제외하고 경고(카드당 1칩 제품은 장치 하나가 카드 하나). 사양표에 없는 제품은 제외·경고. 할당된 장치는 claim 라벨 `nopsy.ai/placement-instance=<ns>.<cr>`로 소유자를 알고 라벨이 없으면 `external:<ns>/<claim>`. 사양표 덮어쓰기: ConfigMap `nopsy-placement-specs`의 `products.yaml`(파싱 실패·중복 제품명 등은 거절하고 내장값 유지) |
 | `planner` | 순수 함수. 그룹 크기 `{1,2,4,8,16,32}` 중 ① 제품 규칙(`allowCardSplit: false`면 카드당 장치 수 이상, 카드 안은 약수·카드 밖은 배수), ② dtype 지원, ③ 메모리 `가중치 + KV ≤ 장치 메모리 × 그룹 × 0.9`, ④ 재고(카드 안 그룹은 best-fit — 이미 쓰는 카드부터, 카드 밖 그룹은 같은 노드의 완전히 빈 카드만)를 통과한 후보를 순위화한다. `throughput`: 카드 경계 → replica 많은 순 → 작은 그룹, `latency`: 카드 경계 → 큰 그룹 → replica. 탈락 사유(`Rejection`)는 모두 보존한다. `min_fit_group`은 재고와 무관한 최소 적합 크기(재배치 목표 산정) |
 | `placement` | 순수 함수. `decide`: 지문(`spec_key`)이 같으면 선택 유지, Warm-up 실패 시 그 크기를 `failedSizes`에 넣고 다음 후보(최대 `MAX_ATTEMPTS`=3), 성공 시 측정값을 `attempts`에 한 번 기록. `effective_spec`(그룹 크기·replicas·CR13 `vllm` tensor 덮어쓰기, 해시·렌더 기준), `validate_auto`, `pin_hash`(claim 템플릿 이름 접미), `accept_move`(재배치 요청 검증·채택) |
 | `render::render_with` | `Placed{choice, moving}`을 받아 claim(`sid in [...]` CEL, 카드 안 그룹이면 `matchAttribute sid`, 인스턴스 라벨), Pod `nodeAffinity`(`kubernetes.io/hostname`), Warm-up 측정 스크립트(`task: chat`일 때만)를 추가한다. 이동 중이면 `maxSurge 1`(`maxUnavailable`은 replica ≥ 2일 때 1, 아니면 0), 평시는 기존 `0/1`. 핀만 바뀌면 해시가 같아 Warm-up Job 이름이 같다 |

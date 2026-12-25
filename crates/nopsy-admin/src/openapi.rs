@@ -169,13 +169,31 @@ pub struct NopsyParallelismSchema {
 
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct NopsyOffloadSchema {
+    #[serde(default)]
+    pub tier: String,
+    pub cpu_max_gb: Option<u32>,
+    pub rds_max_chunks: Option<u32>,
+    pub rds_buffer_size_mb: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct NopsyMmLimitsSchema {
+    pub max_images: u32,
+    pub max_image_bytes: u64,
+    pub max_pixels: u64,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct NopsyKvCacheSchema {
     pub dtype: Option<String>,
     pub prefix_caching: Option<bool>,
     pub sub_block_size: Option<u32>,
     pub prefix_match_unit: Option<u32>,
     pub gpu_memory_utilization: Option<f32>,
-    pub offload: Option<serde_json::Value>,
+    pub offload: Option<NopsyOffloadSchema>,
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -188,7 +206,7 @@ pub struct NopsyEngineSchema {
     pub max_num_seqs: Option<u32>,
     pub parallelism: Option<NopsyParallelismSchema>,
     pub kv_cache: Option<NopsyKvCacheSchema>,
-    pub mm_limits: Option<serde_json::Value>,
+    pub mm_limits: Option<NopsyMmLimitsSchema>,
     #[serde(default)]
     pub extra_args: Vec<String>,
 }
@@ -388,6 +406,8 @@ pub struct NopsyModelStatusSchema {
         NopsySourceSchema,
         NopsyNpuSchema,
         NopsyParallelismSchema,
+        NopsyOffloadSchema,
+        NopsyMmLimitsSchema,
         NopsyKvCacheSchema,
         NopsyEngineSchema,
         NopsyCompileCacheSchema,

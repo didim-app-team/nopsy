@@ -218,11 +218,59 @@ pub fn validate(spec: &NopsyModelSpec) -> Result<(), Vec<String>> {
         }
     }
 
+    validate_extra_args("engine.extraArgs", &eng.extra_args, spec.disaggregation.is_some(), &mut e);
+
     if let Some(d) = &spec.disaggregation {
         validate_disaggregation(spec, d, &mut e);
     }
 
     if e.is_empty() { Ok(()) } else { Err(e) }
+}
+
+/// 전용 필드가 이미 관리하여 `extraArgs`로 중복·덮어쓰기할 수 없는 플래그.
+const MANAGED_ENGINE_FLAGS: &[&str] = &[
+    "--model",
+    "--served-model-name",
+    "--revision",
+    "--model-impl",
+    "--host",
+    "--port",
+    "--max-model-len",
+    "--block-size",
+    "--max-num-batched-tokens",
+    "--max-num-seqs",
+    "--rbln-num-devices-per-local-rank",
+    "--tensor-parallel-size",
+    "-tp",
+    "--pipeline-parallel-size",
+    "-pp",
+    "--data-parallel-size",
+    "-dp",
+    "--runner",
+    "--enable-prefix-caching",
+    "--no-enable-prefix-caching",
+    "--rbln-sub-block-size",
+    "--prefix-match-unit",
+    "--kv-cache-dtype",
+    "--gpu-memory-utilization",
+    "--kv-transfer-config",
+    "--kv-events-config",
+];
+
+fn validate_extra_args(where_: &str, args: &[String], disagg: bool, e: &mut Vec<String>) {
+    for a in args {
+        let trimmed = a.trim();
+        if trimmed.is_empty() {
+            e.push(format!("{where_} must not contain empty strings"));
+            continue;
+        }
+        let flag = trimmed.split('=').next().unwrap_or(trimmed);
+        if MANAGED_ENGINE_FLAGS.contains(&flag)
+            || (disagg && matches!(flag, "--speculative-config" | "--enable-expert-parallel"))
+        {
+            e.push(format!("{where_} must not set {flag} (use the dedicated spec field instead)"));
+        }
+    }
 }
 
 /// 두 역할이 반드시 같아야 하는 값이라 역할별 `extraArgs`로 바꿀 수 없는 플래그.
@@ -339,10 +387,19 @@ fn validate_role(spec: &NopsyModelSpec, name: &str, r: &RoleSpec, e: &mut Vec<St
         }
     }
     for a in &r.extra_args {
-        let flag = a.split('=').next().unwrap_or(a);
+        let trimmed = a.trim();
+        if trimmed.is_empty() {
+            e.push(at("extraArgs must not contain empty strings"));
+            continue;
+        }
+        let flag = trimmed.split('=').next().unwrap_or(trimmed);
         if SHARED_FLAGS.contains(&flag) {
             e.push(at(&format!(
                 "extraArgs must not set {flag} (it must be identical on both roles; set it on engine/disaggregation)"
+            )));
+        } else if MANAGED_ENGINE_FLAGS.contains(&flag) || flag == "--enable-expert-parallel" {
+            e.push(at(&format!(
+                "extraArgs must not set {flag} (use the dedicated role/engine field instead)"
             )));
         }
     }
@@ -742,5 +799,53 @@ disaggregation:
             "maxNumSeqs: 4, gpuMemoryUtilization: 0.9 }",
         ));
         assert!(m.contains("<= 0.85 for the rds tier"), "{m}");
+    }
+
+    #[test]
+    fn engine_and_role_extra_args_reject_managed_flags_and_empty_tokens() {
+        validate(&with(
+            ATOM_CHAT,
+            "maxNumSeqs: 4",
+            "maxNumSeqs: 4\n  extraArgs: ['--trust-remote-code', '--enable-chunked-prefill']",
+        ))
+        .unwrap();
+
+        for bad in [
+            "--tensor-parallel-size=2",
+            "-tp",
+            "--max-model-len",
+            "--block-size=2048",
+            "--max-num-seqs",
+            "--kv-cache-dtype=fp8",
+            "--gpu-memory-utilization",
+            "--enable-prefix-caching",
+            "--rbln-sub-block-size=256",
+        ] {
+            let s = with(
+                ATOM_CHAT,
+                "maxNumSeqs: 4",
+                &format!("maxNumSeqs: 4\n  extraArgs: ['{bad}']"),
+            );
+            assert!(errs(&s).contains("must not set"), "{bad}");
+        }
+
+        let empty = with(ATOM_CHAT, "maxNumSeqs: 4", "maxNumSeqs: 4\n  extraArgs: ['  ']");
+        assert!(errs(&empty).contains("empty"));
+
+        // P/D 모드에서는 engine.extraArgs에서도 --speculative-config와 --enable-expert-parallel 금지,
+        // 역할 extraArgs에서도 --tensor-parallel-size 등 역할 전용 플래그 금지.
+        let pd_eng = with(
+            PD_MINIMAX,
+            "maxModelLen: 204800",
+            "maxModelLen: 204800\n  extraArgs: ['--speculative-config={\"method\":\"eagle3\"}']",
+        );
+        assert!(errs(&pd_eng).contains("must not set"));
+
+        let pd_role = with(
+            PD_MINIMAX,
+            "maxNumSeqs: 1, expertParallel: true }",
+            "maxNumSeqs: 1, expertParallel: true, extraArgs: ['--tensor-parallel-size=2'] }",
+        );
+        assert!(errs(&pd_role).contains("must not set"));
     }
 }

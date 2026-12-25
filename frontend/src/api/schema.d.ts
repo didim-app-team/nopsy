@@ -520,7 +520,7 @@ export interface components {
             maxNumBatchedTokens?: number | null;
             /** Format: int32 */
             maxNumSeqs?: number | null;
-            mmLimits?: unknown;
+            mmLimits?: null | components["schemas"]["NopsyMmLimitsSchema"];
             modelImpl?: string | null;
             parallelism?: null | components["schemas"]["NopsyParallelismSchema"];
         };
@@ -528,12 +528,20 @@ export interface components {
             dtype?: string | null;
             /** Format: float */
             gpuMemoryUtilization?: number | null;
-            offload?: unknown;
+            offload?: null | components["schemas"]["NopsyOffloadSchema"];
             prefixCaching?: boolean | null;
             /** Format: int32 */
             prefixMatchUnit?: number | null;
             /** Format: int32 */
             subBlockSize?: number | null;
+        };
+        NopsyMmLimitsSchema: {
+            /** Format: int64 */
+            maxImageBytes: number;
+            /** Format: int32 */
+            maxImages: number;
+            /** Format: int64 */
+            maxPixels: number;
         };
         NopsyModelItem: {
             annotations?: {
@@ -575,6 +583,15 @@ export interface components {
             devicesPerReplica: number;
             product: string;
             samePcieRoot?: boolean;
+        };
+        NopsyOffloadSchema: {
+            /** Format: int32 */
+            cpuMaxGb?: number | null;
+            /** Format: int32 */
+            rdsBufferSizeMb?: number | null;
+            /** Format: int32 */
+            rdsMaxChunks?: number | null;
+            tier?: string;
         };
         NopsyParallelismSchema: {
             /** Format: int32 */

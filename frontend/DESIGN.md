@@ -18,8 +18,8 @@ Nopsy 관리 콘솔 SPA(React + Vite + TypeScript). 관리 API 계약과 경로 
 | `src/views/UsageView.tsx` | 사용량: 기간(`≤ 35일`)·`tenant_id`·`key_id`·`model`·`group_by` 필터, 요약 합계, 막대 차트 및 표 |
 | `src/views/KeysView.tsx` | 키 관리: 목록·당일 예산 소진율·활성 `inflight`, 키 발급·시크릿 회전(평문 토큰 1회 모달 표시 후 재조회 불가), 한도·모델 수정(`If-Match`, 행 강조·취소), 폐기. 목록(좌) + 고정 발급 패널(우: 식별·권한·한도 묶음) 2단 배치 |
 | `src/views/VirtualModelsView.tsx` | 가상 모델: 규칙·타깃 편집기(`resourceVersion` 동시성 제어, 저장 실패 시 서버 검증 `details` 목록 표시, 미저장 변경 표시·되돌리기) |
-| `src/views/ModelsView.tsx` | 모델(`NopsyModel`): 상태·`placement` 성적표(`Pass`/`Warn`/`Unknown` 및 `conditions`), 수동 재배치 요청(`cards`), 삭제(위험 구역)·`replicas: 0` 시 모델명 정확 입력 후에만 버튼 활성화. 목록 옆 고정(sticky) 편집 패널에서 생성·수정(편집 중 카드 강조, `resourceVersion` 표시, 실시간 JSON 검증 실패 시 저장 비활성, JSON 정렬) |
-| `src/views/OpsView.tsx` | 운영 설정: 마스킹된 `gateway.yaml` 읽기 전용 뷰어, `products.yaml` 사양표 편집기(JSON 실시간 검증·배열 아님 시 저장 비활성, 미저장 변경 표시·되돌리기, JSON 정렬, 내장 기본값 불러오기, 현재 적용(`effective`) 사양 표·출처·`resourceVersion` 표시), `defrag` 스위치·한도 편집기 |
+| `src/views/ModelsView.tsx` | 모델(`NopsyModel`): 상태·`placement` 성적표(`Pass`/`Warn`/`Unknown` 및 `conditions`), 수동 재배치 요청(`cards`), 삭제(위험 구역)·`replicas: 0` 시 모델명 정확 입력 후에만 버튼 활성화. 목록 옆 고정(sticky) 편집 패널에서 전용 폼(모델·NPU·레플리카, 엔진 `modelImpl`·배치·병렬화·KV 캐시·오프로딩·미디어 한도, 자동 배치 확장 옵션, `extraArgs` 자유 인자 및 P/D `disaggregation` 고급 JSON)과 원문 JSON 편집기를 양방향 전환하며 실시간 조합·예약 플래그 검증을 수행 |
+| `src/views/OpsView.tsx` | 운영 설정: 마스킹된 `gateway.yaml` 읽기 전용 뷰어, `products.yaml` 사양표 편집기(행 단위 전용 폼·원문 JSON 양방향 전환, 장치/카드 2의 거듭제곱·중복 제품명·`dtypes` 실시간 검증, 미저장 변경 표시·되돌리기, 내장 기본값 불러오기, 현재 적용(`effective`) 사양 표·출처·`resourceVersion` 표시), `defrag` 스위치·한도 편집기 |
 
 ## 내부 결정
 

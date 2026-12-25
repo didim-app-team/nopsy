@@ -159,9 +159,10 @@ async fn nopsymodel_crud_validates_with_operator_requires_confirm_never_touches_
             .is_none()
     );
 
-    // 2. 잘못된 auto 배치(profile 누락) → 400
+    // 2. 잘못된 auto 배치(profile 누락) 및 extraArgs 전용 플래그 중복 → 400
     let mut bad_auto = valid_atom_spec();
     bad_auto["placement"] = json!({"mode": "auto"});
+    bad_auto["engine"]["extraArgs"] = json!(["--max-model-len=4096"]);
     let (st, err, _) = env
         .request(
             Method::POST,
@@ -173,6 +174,13 @@ async fn nopsymodel_crud_validates_with_operator_requires_confirm_never_touches_
         .await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
     assert_eq!(err["error"]["code"], "validation_failed");
+    assert!(
+        err["error"]["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d.as_str().unwrap_or_default().contains("extraArgs"))
+    );
 
     // 3. 정상 CR 생성 → 201
     env.kube.clear_calls();
