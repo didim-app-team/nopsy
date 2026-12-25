@@ -1,7 +1,9 @@
 name: image
 # main 푸시(머지)·버전 태그(v*) 푸시 시 gateway·telemetry·operator 이미지를 GHCR에 올린다.
 #   ghcr.io/<owner>/nopsy-<target>:<v태그 | sha-<커밋>>  +  :latest(가장 최근 빌드)
-# 이미지별로 최근 3개 버전만 남기고 나머지는 삭제한다.
+# 이미지는 linux/amd64 + linux/arm64 멀티 아키텍처 매니페스트다.
+#   build: 아키텍처별 네이티브 러너에서 빌드해 digest로만 푸시(QEMU 에뮬레이션 없음)
+#   merge: 두 digest를 하나의 태그 매니페스트로 합친 뒤, 태그된 최근 3개 버전만 남기고 정리
 on:
   push:
     branches: [main]
@@ -16,8 +18,55 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  image:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [gateway, telemetry, operator]
+        include:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+        arch: [amd64, arm64]
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/nopsy-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/${{ matrix.arch }}
+          # 태그 없이 digest로만 푸시하고, 태그는 merge 잡이 매니페스트에 붙인다.
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # 증명(attestation) 매니페스트가 태그 없는 버전으로 쌓이지 않게 끈다.
+          provenance: false
+          sbom: false
+          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.target }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.target }}-${{ matrix.arch }},mode=max
+      - name: digest 내보내기
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.target }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
     runs-on: ubuntu-latest
+    needs: build
     strategy:
       fail-fast: false
       matrix:
@@ -25,7 +74,11 @@ jobs:
     env:
       IMAGE: ghcr.io/${{ github.repository_owner }}/nopsy-${{ matrix.target }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.target }}-*
+          merge-multiple: true
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -40,24 +93,19 @@ jobs:
             type=ref,event=tag
             type=sha,prefix=sha-,enable=${{ github.ref_type == 'branch' }}
             type=raw,value=latest
-          labels: |
-            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-      - uses: docker/build-push-action@v6
+      - name: 멀티 아키텍처 매니페스트 생성
+        working-directory: /tmp/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf "${IMAGE}@sha256:%s " *)
+      - name: 매니페스트 확인
+        run: docker buildx imagetools inspect "${IMAGE}:latest"
+      # 태그된 최근 3개 버전(멀티 아키텍처 매니페스트 단위)만 유지한다. `latest`는 항상 방금 올린 버전에 붙어 있다.
+      # 아키텍처별 하위 이미지는 태그가 없으므로 매니페스트가 참조하는 것은 지우지 않는 전용 액션을 쓴다.
+      - uses: dataaxiom/ghcr-cleanup-action@v1
         with:
-          context: .
-          target: ${{ matrix.target }}
-          push: true
-          # 증명(attestation) 매니페스트가 태그 없는 버전으로 쌓여 보존 개수를 깎지 않게 끈다.
-          provenance: false
-          sbom: false
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: type=gha,scope=${{ matrix.target }},mode=max
-      # 최근 3개 버전(태그 단위)만 유지한다. `latest`는 항상 방금 올린 버전에 붙어 있다.
-      - uses: actions/delete-package-versions@v5
-        with:
-          owner: ${{ github.repository_owner }}
-          package-name: nopsy-${{ matrix.target }}
-          package-type: container
-          min-versions-to-keep: 3
+          token: ${{ secrets.GITHUB_TOKEN }}
+          package: nopsy-${{ matrix.target }}
+          keep-n-tagged: 3
+          delete-untagged: true

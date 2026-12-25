@@ -16,7 +16,7 @@ Kubernetes(NPU 노드 포함)에 Nopsy 스택(operator·gateway·telemetry·Valk
 
 ## 2. 이미지 빌드
 
-**CI(권장)**: `main`에 푸시(머지)하거나 버전 태그를 푸시하면 `.github/workflows/image.yml`이 3개 이미지를 빌드해 GHCR(`ghcr.io/<owner>/nopsy-{gateway,telemetry,operator}`)에 `:sha-<커밋>`(main) 또는 `:<태그>`(v 태그)와 `:latest`로 올리고, 이미지별로 최근 3개 버전만 남기고 지운다.
+**CI(권장)**: `main`에 푸시(머지)하거나 버전 태그를 푸시하면 `.github/workflows/image.yml`이 3개 이미지를 빌드해 GHCR(`ghcr.io/<owner>/nopsy-{gateway,telemetry,operator}`)에 `:sha-<커밋>`(main) 또는 `:<태그>`(v 태그)와 `:latest`로 올린다. 이미지는 `linux/amd64`·`linux/arm64` 멀티 아키텍처 매니페스트이며(네이티브 러너 `ubuntu-latest`·`ubuntu-24.04-arm`에서 아키텍처별로 빌드한 뒤 합친다), 이미지별로 태그된 최근 3개 버전만 남기고 지운다.
 
 ```bash
 git tag v0.1.0 && git push origin v0.1.0

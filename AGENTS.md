@@ -24,7 +24,7 @@ This file provides guidance to AI coding assistants (Claude Code, Codex, Gemini,
 - **README.md vs ARCHITECTURE.md / DESIGN.md.** README는 **인간 독자**(저장소 방문자·기여자)용이다. 계약·내부 설계는 README에 복사하지 않고 [ARCHITECTURE.md](ARCHITECTURE.md)·`<comp>/DESIGN.md`로 **링크만** 한다. 
 - **배포 가능한 패키지·실행 하네스**에는 README를 둘 수 있다 — 해당 디렉터리 **로컬 사용법만**.
 - 파일이 새로 생기거나 용도가 바뀌면 위 표를 즉시 갱신한다.
-- 배포 런북은 `deploy/SETUP.md`, Kustomize 베이스는 `deploy/k8s/base/`, PR/push CI는 `.github/workflows/ci.yml`, `main` 푸시·버전 태그(`v*`) 이미지 빌드·GHCR 푸시(최근 3개 버전 보존, `latest`)는 `.github/workflows/image.yml`. 빈 stub을 만들지 않는다.
+- 배포 런북은 `deploy/SETUP.md`, Kustomize 베이스는 `deploy/k8s/base/`, PR/push CI는 `.github/workflows/ci.yml`, `main` 푸시·버전 태그(`v*`) 이미지 빌드·GHCR 푸시(`linux/amd64`+`linux/arm64` 멀티 아키텍처, 태그된 최근 3개 버전 보존, `latest`)는 `.github/workflows/image.yml`. 빈 stub을 만들지 않는다.
  
 ## 2. 수행 방법 (How we work in this repo)
  
