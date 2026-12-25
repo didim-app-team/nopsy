@@ -1,0 +1,61 @@
+name: image
+# 버전 태그(v*)를 푸시하면 gateway·telemetry·operator 이미지를 GHCR에 올린다.
+#   ghcr.io/<owner>/nopsy-<target>:<태그>  +  :latest(가장 최근 빌드)
+# 이미지별로 최근 3개 버전만 남기고 나머지는 삭제한다.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [gateway, telemetry, operator]
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/nopsy-${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          push: true
+          # 증명(attestation) 매니페스트가 태그 없는 버전으로 쌓여 보존 개수를 깎지 않게 끈다.
+          provenance: false
+          sbom: false
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: type=gha,scope=${{ matrix.target }},mode=max
+      # 최근 3개 버전(태그 단위)만 유지한다. `latest`는 항상 방금 올린 버전에 붙어 있다.
+      - uses: actions/delete-package-versions@v5
+        with:
+          owner: ${{ github.repository_owner }}
+          package-name: nopsy-${{ matrix.target }}
+          package-type: container
+          min-versions-to-keep: 3

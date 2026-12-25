@@ -16,6 +16,14 @@ Kubernetes(NPU 노드 포함)에 Nopsy 스택(operator·gateway·telemetry·Valk
 
 ## 2. 이미지 빌드
 
+**CI(권장)**: 버전 태그를 푸시하면 `.github/workflows/image.yml`이 3개 이미지를 빌드해 GHCR(`ghcr.io/<owner>/nopsy-{gateway,telemetry,operator}`)에 `:<태그>`와 `:latest`로 올리고, 이미지별로 최근 3개 버전만 남기고 지운다.
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+**수동**:
+
 ```bash
 docker build --target gateway   -t <registry>/nopsy-gateway:<tag>   .
 docker build --target telemetry -t <registry>/nopsy-telemetry:<tag> .
