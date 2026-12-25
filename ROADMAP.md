@@ -20,6 +20,7 @@
 | **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 완료 |
 | **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 완료 |
 | **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 완료 (실 RoCE 1P1D 스모크 제외) |
+| **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | 계획 (초안) |
 
 ---
 
@@ -71,6 +72,16 @@
 - **Step 6.2**: `gateway`가 P/D 모델의 `InferencePool` 진입점을 논리 엔드포인트로 라우팅하고, `telemetry`의 `serving_role`별 상태로 풀 단위 서킷 판정을 수행한다.
   - **Verify**: prefill 또는 decode Pod 전체 `CIRCUIT_OPEN` 주입 시 풀 `CIRCUIT_OPEN` 및 `tier` 폴백, 일부만 장애 시 풀 유지 시나리오 테스트 통과. 실제 RoCE 구성 Rebel100 2노드 1P1D 스모크(수동).
 
+### M7. 하드웨어 재고 기반 자동 배치 플래너 (초안)
+목표: 사람이 `devicesPerReplica`·병렬화·`replicas`를 직접 고르는 대신, `operator`가 클러스터의 실제 가속기 구성(노드 수, 노드별 카드 종류·장수, 카드당 칩 수·메모리)과 모델 크기·목표로 배치를 고른다. 수동 지정(현재 방식)은 그대로 유지한다(ARCHITECTURE.md §1.11, §3.10).
+- **Step 7.1 재고(Inventory) 수집**: DRA `ResourceSlice`(`resource.k8s.io/v1`)를 읽어 노드 → 카드 → 장치(칩) 트리를 만든다. 슬라이스에 없는 정보(카드당 장치 수, 장치당 메모리, 지원 dtype, 카드 내 묶음 규칙)는 **내장 제품 사양표**(관리자 `ConfigMap`으로 덮어쓰기 가능)로 보완한다. 재고 모델은 벤더 중립(`vendor`, `product`, `deviceClass`)으로 두되, 이번 마일스톤에서 배치를 만드는 대상은 Rebellions 제품뿐이다(GPU는 계약 §1.1 변경 후).
+  - **Verify**: ATOM-Max 2노드 × 카드 4장 × 칩 4개, CR13 혼합 노드, 사양표에 없는 제품(→ 배치 대상 제외 + 경고) `ResourceSlice` 픽스처 테이블 테스트. 카드 식별 속성이 없는 슬라이스에서는 카드 경계를 추정하지 않고 "카드 정렬 불가"로 표시.
+- **Step 7.2 배치 플래너(순수 함수)**: `(모델 프로파일, 목표, 재고, 사용 중 장치) → 후보 배치 목록(순위)`. 모델 프로파일은 파라미터 수·가중치 dtype(제품 사양표가 허용하는 것)·`maxModelLen`·토큰당 KV 크기. 규칙: ① ATOM RSD 그룹 크기는 `{1,2,4,…}` 중 **카드 안에서 끝나는 크기 우선**(카드당 칩 수를 넘을 때만 여러 카드, 같은 노드), ② `가중치 + 최소 KV(maxModelLen × 최소 동시 시퀀스) + 여유분 ≤ 장치 메모리 × 그룹 크기`, ③ 목표 `throughput`은 가장 작은 적합 그룹 × 최대 replica, `latency`·긴 컨텍스트는 더 큰 그룹, ④ 그룹이 카드·노드 경계를 넘지 않도록 빈 패킹.
+  - **Verify**: 7B·14B·32B × fp16·int8 × 목표 테이블 테스트(예: 32B int8 → CA25 4칩 그룹, 카드당 1 replica), 메모리·재고 부족 시 사유와 함께 후보 없음, 카드 경계를 넘는 후보가 같은 크기의 카드 내 후보보다 앞서지 않음.
+- **Step 7.3 CRD·조정 연동**: `spec.placement: { mode: manual | auto, objective: throughput | latency, maxReplicas }`. `auto`면 플래너 1순위로 `npu`·병렬화·`replicas`를 채워 렌더링하고 `status.placement`에 선택 근거를 기록한다. Warm-up `Job`이 메모리 부족 등으로 실패하면 다음 후보로 넘어간다(재시도 상한, 소진 시 `Degraded`). DRA claim에 카드 식별 속성 `matchAttribute`를 추가해 같은 카드 할당을 강제한다.
+  - **Verify**: Mock API 서버 테스트로 `auto` → 1순위 렌더링, Warm-up 실패 → 2순위로 해시 변경·재Warm-up, 후보 소진 → `Degraded`, `manual` CR 렌더링 골든 불변.
+- **착수 전 확인(Rebellions)**: §3 항목 11.
+
 ---
 
 ## 3. 미결정 및 추후 확장 항목 (Open & Deferred Items)
@@ -98,3 +109,8 @@
    - 벤더링 `rbln_services.proto`에 `p_state`·`rbln_npu_health`가 있는지(ARCHITECTURE.md §3.5 대체 규칙 적용 여부), DRA 모드 `PodResourcesLister`의 `dynamic_resources[].claim_resources[].cdi_devices[].name`이 RSMD `Device.uuid`/`name`과 매칭되는 형태인지, Rebel100(`RBLN-CR13`) `dev_id` 값을 실장비에서 확인한다.
 10. **OTLP 직접 익스포트 보류 (M2.1)**:
    - `telemetry`는 Prometheus `/metrics`만 구현한다. OTLP는 OTel Collector의 Prometheus receiver 스크랩으로 대체하며, 직접 OTLP push가 필요해지면 추가한다.
+11. **자동 배치 플래너 착수 전 하드웨어 확인 (M7 착수 전)**:
+   - Rebellions DRA 드라이버 `ResourceSlice`가 **카드 식별 속성**(같은 카드의 칩 4개를 묶을 수 있는 값)과 장치 메모리를 게시하는지. 없으면 `pcieRoot`·NUMA로 대체 가능한지.
+   - ATOM-Max에서 칩 1개·2개 RSD 그룹 인스턴스의 실제 성능과, 한 카드를 여러 Pod가 나눠 쓰는 구성의 지원 여부(공식 문서는 CA25 카드의 장치 4개를 같은 RSD 그룹·컨테이너에 두도록 권고). 칩 하나를 여러 `vllm-rbln` 프로세스가 공유하는 구성은 미지원으로 간주한다.
+   - `vllm-rbln`이 ATOM에서 지원하는 가중치 dtype(스펙시트의 INT4 TOPS와 별개로 실제 양자화 경로)과 KV 캐시 메모리 산정식(`gpuMemoryUtilization`·`kvcache_num_blocks`).
+   - Rebel100(`RBLN-CR13`) 카드 메모리와 카드 간 `rbln-ccl` 배치 규칙.
