@@ -218,7 +218,12 @@ pub fn validate(spec: &NopsyModelSpec) -> Result<(), Vec<String>> {
         }
     }
 
-    validate_extra_args("engine.extraArgs", &eng.extra_args, spec.disaggregation.is_some(), &mut e);
+    validate_extra_args(
+        "engine.extraArgs",
+        &eng.extra_args,
+        spec.disaggregation.is_some(),
+        &mut e,
+    );
 
     if let Some(d) = &spec.disaggregation {
         validate_disaggregation(spec, d, &mut e);
@@ -268,7 +273,9 @@ fn validate_extra_args(where_: &str, args: &[String], disagg: bool, e: &mut Vec<
         if MANAGED_ENGINE_FLAGS.contains(&flag)
             || (disagg && matches!(flag, "--speculative-config" | "--enable-expert-parallel"))
         {
-            e.push(format!("{where_} must not set {flag} (use the dedicated spec field instead)"));
+            e.push(format!(
+                "{where_} must not set {flag} (use the dedicated spec field instead)"
+            ));
         }
     }
 }
