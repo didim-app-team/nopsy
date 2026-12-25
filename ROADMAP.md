@@ -128,3 +128,7 @@
    - 컴파일 캐시: 키는 서빙 설정(`max_model_len`·`block_size`·`max_num_seqs`·`max_num_batched_tokens`)·`num_devices_per_local_rank`·`gpu_memory_utilization`·가중치 식별자·컴파일러 major.minor·NPU 종류. `optimum_overrides.device`(장치 번호)는 제외 → **다른 카드로 옮겨도 재사용**(7.5 재배치 전제 성립).
    - 인터커넥트: RSMD에 실시간 칩·카드 간 대역폭·지연 지표는 없다(`RblnListTopology`는 NUMA·RSD 그룹·PCIe 링크 속도/폭만). `rbln-smi --topo` 거리 행렬(같은 카드 4, 다른 카드·NUMA 8)과 `rblnBandwidthLatencyTest`(CA25 P2P 약 59 GB/s, 2.24 µs)는 정적·수동 도구 → 7.4는 Warm-up 부하 측정 비교로 추정.
    - 남은 미확인: `RBLN-CR13`·`RBLN-CA22` 장치 메모리 실측값(슬라이스 `capacity`가 우선, 없으면 관리자 사양표), `sid`의 클러스터 내 유일성(보드 시리얼로 가정).
+12. **한글 이름·주소 PII 탐지 보류 (M3 가드레일 확장)**:
+   - 현재 PII 패턴은 ASCII 정규식뿐이라(`guardrail/patterns.rs`, DFA `unicode(false)`) 한글 문장 속 주민등록번호·전화번호·이메일·카드 등 정형 PII는 잡지만(UTF-8 경계·Hold-back 테스트 포함) **한글 이름·주소 같은 비정형 PII는 탐지·가명화하지 못한다**. ML 분류기(`guardrail_ml`)는 프롬프트 인젝션 전용이다.
+   - 보류 사유: 정규식으로는 정확도가 나오지 않아 NER 계열 모델이 필요하고, 그러면 Hold-back 창(최대 일치 길이 `MAX_MATCH_LEN = 200`바이트, 유한성 계약)·스트리밍 청크 경계 처리·`fail_closed` 예산(ARCHITECTURE §1 계약 8)을 다시 설계해야 한다.
+   - 착수 전 정할 것: 탐지 방식(NER 모델 vs 사전·규칙), 스트리밍 출력 경로 적용 범위, 지연 예산, 오탐 시 `REDACTED` 캐시 우회 영향, 한글 평가 데이터셋. 그때까지 한글 이름·주소가 들어갈 수 있는 워크로드에는 이 한계를 운영 문서·MARKETING에 과장 없이 명시한다.
