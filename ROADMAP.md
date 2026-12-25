@@ -20,7 +20,7 @@
 | **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 완료 |
 | **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 완료 |
 | **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 완료 (실 RoCE 1P1D 스모크 제외) |
-| **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | 계획 (초안) |
+| **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | 계획 (초안) — 7.1~7.3 배치, 7.4 검증·성적표, 7.5 조각화 방지·재배치 |
 
 ---
 
@@ -80,6 +80,10 @@
   - **Verify**: 7B·14B·32B × fp16·int8 × 목표 테이블 테스트(예: 32B int8 → CA25 4칩 그룹, 카드당 1 replica), 메모리·재고 부족 시 사유와 함께 후보 없음, 카드 경계를 넘는 후보가 같은 크기의 카드 내 후보보다 앞서지 않음.
 - **Step 7.3 CRD·조정 연동**: `spec.placement: { mode: manual | auto, objective: throughput | latency, maxReplicas }`. `auto`면 플래너 1순위로 `npu`·병렬화·`replicas`를 채워 렌더링하고 `status.placement`에 선택 근거를 기록한다. Warm-up `Job`이 메모리 부족 등으로 실패하면 다음 후보로 넘어간다(재시도 상한, 소진 시 `Degraded`). DRA claim에 카드 식별 속성 `matchAttribute`를 추가해 같은 카드 할당을 강제한다.
   - **Verify**: Mock API 서버 테스트로 `auto` → 1순위 렌더링, Warm-up 실패 → 2순위로 해시 변경·재Warm-up, 후보 소진 → `Degraded`, `manual` CR 렌더링 골든 불변.
+- **Step 7.4 배치 검증·성적표**: 계획과 실제를 비교한다. ① 할당 검증: 생성된 `ResourceClaim`의 실제 할당 장치(노드·카드)가 계획 후보와 일치하는지 확인하고 불일치 시 `status.placement.conditions`에 기록한다. ② 예측 대비 실측: `telemetry`의 칩별 사용률·메모리와 vLLM 지표(KV 사용률, 대기열, TTFT·토큰 간 지연, tok/s)를 계획 시점의 예측(KV 여유·예상 동시성)과 비교해 `status.placement.report`와 메트릭(`nopsy_placement_*`)으로 남긴다. ③ 인터커넥트 영향: RSMD에 지표가 없으면 직접 측정 대신 Warm-up `Job` 끝의 짧은 부하 측정(TTFT·ITL)을 배치 후보 간 비교해 추정한다. 판정 기준은 사용률 자체가 아니라 **지연 SLO를 지키면서 `tok/s/W`가 최대**인지이며, 사용률·KV 선점(preemption) 횟수는 원인 설명용 보조 지표다.
+  - **Verify**: 계획과 다른 카드가 할당된 `ResourceClaim` 픽스처 → 불일치 조건 기록, 예측과 실측 합성 지표 → 성적표 판정(통과/경고) 테이블 테스트, KV 포화·선점 급증 시 "한계 근접" 경고(사용률 100%를 정상으로 판정하지 않음).
+- **Step 7.5 조각화 방지·무중단 재배치**: ① 예방: 플래너가 이미 일부 쓰이는 카드를 먼저 채우고(best-fit) 큰 그룹(4칩)이 들어갈 빈 카드를 남기는 후보에 가점한다. ② 조각모음: 큰 모델이 후보 없음으로 대기 중이고 이동으로 해소될 수 있을 때만, **새 위치에 먼저 띄워 Ready가 된 뒤 옛 Pod를 비우는(make-before-break)** 방식으로 이동 계획을 만든다(대상 CR의 `spec.placement` 변경 → 기존 Warm-up·롤아웃 경로 재사용, 컴파일 캐시 PVC 재사용). 게이트웨이는 헬스 기반 라우팅으로 이동 중에도 살아 있는 Pod로 보낸다. ③ 안전장치: 동시 이동 수 상한, 모델별 최소 가용 replica 보장, 이동용 여유 장치가 없으면 이동하지 않음, 이동 이득(배치 가능해지는 대기 모델)이 없으면 실행하지 않음, 관리자 비활성 스위치.
+  - **Verify**: 1칩 모델이 카드 4장에 흩어진 재고 + 4칩 모델 대기 픽스처 → 이동 계획 생성(이동 수 최소, 최소 가용 replica 유지), 이득 없음·여유 없음·상한 초과 시 계획 없음, 예방 규칙으로 같은 요청 순서에서 흩어짐이 줄어드는지 비교 테스트, Mock API 서버로 새 위치 Ready 전에는 옛 Pod 유지.
 - **착수 전 확인(Rebellions)**: §3 항목 11.
 
 ---
@@ -114,3 +118,5 @@
    - ATOM-Max에서 칩 1개·2개 RSD 그룹 인스턴스의 실제 성능과, 한 카드를 여러 Pod가 나눠 쓰는 구성의 지원 여부(공식 문서는 CA25 카드의 장치 4개를 같은 RSD 그룹·컨테이너에 두도록 권고). 칩 하나를 여러 `vllm-rbln` 프로세스가 공유하는 구성은 미지원으로 간주한다.
    - `vllm-rbln`이 ATOM에서 지원하는 가중치 dtype(스펙시트의 INT4 TOPS와 별개로 실제 양자화 경로)과 KV 캐시 메모리 산정식(`gpuMemoryUtilization`·`kvcache_num_blocks`).
    - Rebel100(`RBLN-CR13`) 카드 메모리와 카드 간 `rbln-ccl` 배치 규칙.
+   - (7.4) RSMD 또는 `rbln-smi`가 칩 간·카드 간 인터커넥트 지표(대역폭·지연·오류)를 제공하는지. 없으면 Warm-up 부하 측정 비교로 대체한다.
+   - (7.5) 컴파일 캐시 재사용 조건: 캐시 키에 장치 수·NPU 종류만 들어가고 특정 카드·노드 번호는 들어가지 않는지(다른 카드로 옮겨도 Cold Compile 없이 재사용되는지), RSD 그룹 `group_id` 재구성 제약.
