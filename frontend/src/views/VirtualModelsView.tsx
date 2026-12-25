@@ -1,18 +1,22 @@
 import { useEffect, useState } from "react";
 import { adminApi, type Schemas } from "../api/client";
 import { ErrorBanner } from "../components/ErrorBanner";
+import { PageHeader } from "../components/PageHeader";
 
 export function VirtualModelsView() {
   const [items, setItems] = useState<Schemas["VirtualModelSchema"][]>([]);
   const [resourceVersion, setResourceVersion] = useState<string | null>(null);
   const [error, setError] = useState<unknown>(null);
   const [savedMsg, setSavedMsg] = useState<string | null>(null);
+  const [baseline, setBaseline] = useState("[]");
+  const dirty = JSON.stringify(items) !== baseline;
 
   const load = async () => {
     setError(null);
     try {
       const res = await adminApi.getVirtualModels();
       setItems(res.virtual_models);
+      setBaseline(JSON.stringify(res.virtual_models));
       setResourceVersion(res.resource_version ?? null);
     } catch (err) {
       setError(err);
@@ -46,6 +50,7 @@ export function VirtualModelsView() {
     try {
       const res = await adminApi.putVirtualModels({ virtual_models: items }, resourceVersion);
       setItems(res.virtual_models);
+      setBaseline(JSON.stringify(res.virtual_models));
       setResourceVersion(res.resource_version ?? null);
       setSavedMsg("가상 모델 라우팅 설정이 저장되었습니다.");
     } catch (err) {
@@ -55,23 +60,52 @@ export function VirtualModelsView() {
 
   return (
     <section className="view-section">
-      <div className="row-between">
-        <h2>가상 모델 라우팅 (virtual_models.yaml)</h2>
-        <div className="btn-group">
-          <button type="button" className="btn-secondary" onClick={addVirtualModel}>
-            + 가상 모델 추가
-          </button>
-          <button type="button" className="btn-primary" onClick={() => void handleSave()}>
-            가상 모델 저장
-          </button>
-        </div>
-      </div>
+      <PageHeader
+        title="가상 모델 라우팅 (virtual_models.yaml)"
+        description="요청 모델명을 실제 모델 타깃(tier·weight)으로 라우팅하고 폴백 순서를 정합니다."
+        meta={
+          <>
+            {dirty && <span className="badge badge-warn">저장되지 않은 변경</span>}{" "}
+            resourceVersion: {resourceVersion ?? "-"}
+          </>
+        }
+        actions={
+          <>
+            <button type="button" className="btn-secondary" onClick={addVirtualModel}>
+              + 가상 모델 추가
+            </button>
+            {dirty && (
+              <button type="button" className="btn-ghost" onClick={() => void load()}>
+                되돌리기
+              </button>
+            )}
+            <button type="button" className="btn-primary" onClick={() => void handleSave()}>
+              가상 모델 저장
+            </button>
+          </>
+        }
+      />
 
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
       {savedMsg && <div className="banner banner-ok">{savedMsg}</div>}
 
+      {items.length === 0 && (
+        <div className="card muted">정의된 가상 모델이 없습니다. "+ 가상 모델 추가"로 시작하세요.</div>
+      )}
       {items.map((vm, idx) => (
         <div key={idx} className="card">
+          <div className="card-header">
+            <h3>
+              {vm.name || "(이름 없음)"} <span className="badge badge-ok">{vm.task}</span>
+            </h3>
+            <button
+              type="button"
+              className="btn-danger"
+              onClick={() => setItems((prev) => prev.filter((_, i) => i !== idx))}
+            >
+              제거
+            </button>
+          </div>
           <div className="form-grid">
             <label>
               가상 모델 이름
@@ -105,18 +139,9 @@ export function VirtualModelsView() {
                 }
               />
             </label>
-            <div className="form-actions">
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={() => setItems((prev) => prev.filter((_, i) => i !== idx))}
-              >
-                제거
-              </button>
-            </div>
           </div>
 
-          <h4>기본 타깃 (default_targets)</h4>
+          <h4 className="subsection-title">기본 타깃 (default_targets)</h4>
           {vm.default_targets.map((t, tIdx) => (
             <div key={tIdx} className="form-grid" style={{ marginBottom: "0.5rem" }}>
               <label>

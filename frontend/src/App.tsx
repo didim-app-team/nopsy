@@ -182,7 +182,7 @@ export function App() {
     <div className="app-shell">
       <header className="topbar">
         <div className="brand">
-          <strong>Nopsy</strong> <span className="muted">M8 Admin Console</span>
+          <strong>Nopsy</strong> <span className="muted">Admin Console</span>
         </div>
         <nav className="topnav" aria-label="주 메뉴">
           {TABS.map((t) => (

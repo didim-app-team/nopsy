@@ -1,4 +1,5 @@
 import type { Schemas } from "../api/client";
+import { PageHeader } from "../components/PageHeader";
 import { TimeSeriesChart } from "../components/TimeSeriesChart";
 
 export function OverviewView({
@@ -20,7 +21,15 @@ export function OverviewView({
 
   return (
     <section className="view-section">
-      <h2>클러스터 개요</h2>
+      <PageHeader
+        title="클러스터 개요"
+        description="게이트웨이 트래픽·지연·캐시와 NPU 엔드포인트 상태 요약"
+        meta={
+          latest
+            ? `마지막 수집 ${new Date(latest.scraped_at_unix_ms).toLocaleTimeString()} · 5초 주기`
+            : "수집 대기 중"
+        }
+      />
       <div className="kpi-grid">
         <div className="card kpi-card">
           <span className="kpi-label">초당 요청 (RPS)</span>
@@ -48,9 +57,9 @@ export function OverviewView({
           <strong className="kpi-value">{((latest?.cache_hit_ratio ?? 0) * 100).toFixed(1)}%</strong>
           <span className="muted">토큰 처리율: {(latest?.tokens_per_sec ?? 0).toFixed(1)} tok/s</span>
         </div>
-        <div className="card kpi-card">
+        <div className={`card kpi-card${openEndpoints > 0 ? " kpi-card-alert" : ""}`}>
           <span className="kpi-label">NPU 엔드포인트 / 서킷</span>
-          <strong className="kpi-value" data-testid="overview-circuit-summary">
+          <strong className="kpi-value kpi-value-sm" data-testid="overview-circuit-summary">
             정상 {healthyEndpoints} / 주의 {degradedEndpoints} / 차단 {openEndpoints}
           </strong>
           <span className="muted">최근 30분 서킷 이벤트: {circuitEvents.length}건</span>
@@ -78,7 +87,10 @@ export function OverviewView({
       </div>
 
       <div className="card">
-        <h3>최근 서킷 개방(CIRCUIT_OPEN) 이벤트</h3>
+        <div className="card-header">
+          <h3>최근 서킷 개방(CIRCUIT_OPEN) 이벤트</h3>
+          <span className="muted">최신 8건</span>
+        </div>
         {circuitEvents.length === 0 ? (
           <p className="muted">최근 30분 내 서킷 이벤트가 없습니다.</p>
         ) : (
@@ -102,7 +114,7 @@ export function OverviewView({
                     <td>
                       <span className="badge badge-danger">{ev.reason}</span>
                     </td>
-                    <td>{new Date(ev.at_unix_ms).toISOString()}</td>
+                    <td>{new Date(ev.at_unix_ms).toLocaleString()}</td>
                   </tr>
                 ))}
             </tbody>

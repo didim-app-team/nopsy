@@ -290,6 +290,36 @@ describe("Nopsy Admin Console SPA", () => {
           { status: 400, headers: { "content-type": "application/json" } },
         );
       }
+      if (url.startsWith("/api/admin/v1/usage")) {
+        return Response.json({
+          from: "20261219",
+          to: "20261225",
+          group_by: "day",
+          totals: { requests: 200, prompt_tokens: 3000, completion_tokens: 1000, total_tokens: 4000, cache_hits: 50 },
+          buckets: [
+            { group: "20261225", requests: 200, prompt_tokens: 3000, completion_tokens: 1000, total_tokens: 4000, cache_hits: 50 },
+          ],
+        });
+      }
+      if (url === "/api/admin/v1/placement/specs" && method === "GET") {
+        const ca25 = { product: "RBLN-CA25", devicesPerCard: 4, deviceMemoryGib: 16, allowCardSplit: true, dtypes: ["bf16"] };
+        return Response.json({
+          resource_version: "rv-specs-1",
+          defaults: [ca25, { product: "RBLN-CR13", devicesPerCard: 8, deviceMemoryGib: 32, allowCardSplit: false, dtypes: ["bf16", "fp8"] }],
+          overrides: [],
+          effective: [ca25],
+        });
+      }
+      if (url === "/api/admin/v1/placement/defrag" && method === "GET") {
+        return Response.json({
+          resource_version: "rv-specs-1",
+          from_configmap: false,
+          defrag: { enabled: false, maxMoves: 1, minAvailable: 1 },
+        });
+      }
+      if (url === "/api/admin/v1/config/gateway" && method === "GET") {
+        return Response.json({ present: false, config: null });
+      }
       if (url === "/api/admin/v1/models" && method === "GET") {
         return Response.json({
           catalog: [
@@ -435,6 +465,111 @@ describe("Nopsy Admin Console SPA", () => {
     expect(deleteBtn).toBeDisabled();
     await user.type(confirmInput, "one");
     expect(deleteBtn).toBeEnabled();
+  });
+
+  it("opens the model spec editor panel with live JSON validation and replicas=0 guard", async () => {
+    mockDefaultApi();
+    window.sessionStorage.setItem(SESSION_TOKEN_KEY, "adm_valid");
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /^모델$/i }));
+    await user.click(await screen.findByRole("button", { name: /스펙 편집/i }));
+
+    const editor = screen.getByRole("region", { name: /모델 스펙 편집기/i });
+    expect(within(editor).getByText(/모델 수정: exaone/)).toBeInTheDocument();
+    expect(within(editor).getByText(/rv-m-1/)).toBeInTheDocument();
+    expect(screen.getByTestId("model-card-exaone")).toHaveClass("card-editing");
+
+    const textarea = within(editor).getByLabelText(/NopsyModelSpec JSON/i);
+    const save = within(editor).getByRole("button", { name: /스펙 저장/i });
+    expect(save).toBeEnabled();
+    expect(within(editor).queryByLabelText(/모델명 확인/i)).not.toBeInTheDocument();
+
+    await user.clear(textarea);
+    await user.type(textarea, "{{");
+    expect(within(editor).getByRole("status")).toHaveTextContent(/JSON 오류/);
+    expect(save).toBeDisabled();
+
+    await user.clear(textarea);
+    await user.type(textarea, '{{"replicas": 0}');
+    expect(within(editor).getByRole("status")).toHaveTextContent(/유효/);
+    const confirm = within(editor).getByLabelText(/모델명 확인/i);
+    expect(save).toBeDisabled();
+    await user.type(confirm, "exaone");
+    expect(save).toBeEnabled();
+
+    await user.click(within(editor).getByRole("button", { name: /취소/i }));
+    expect(within(editor).getByText(/새 NopsyModel 생성/)).toBeInTheDocument();
+  });
+
+  it("edits the placement product spec table with effective preview, live JSON validation and defaults loader", async () => {
+    mockDefaultApi();
+    window.sessionStorage.setItem(SESSION_TOKEN_KEY, "adm_valid");
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /운영 설정/i }));
+    const editor = await screen.findByRole("region", { name: /제품 사양표 편집기/i });
+    expect(await within(editor).findByText(/rv-specs-1/)).toBeInTheDocument();
+    expect(within(editor).getByText(/내장 기본값/)).toBeInTheDocument();
+
+    const preview = within(editor).getByRole("table", { name: /현재 적용 사양/i });
+    expect(within(preview).getByText("RBLN-CA25")).toBeInTheDocument();
+
+    const textarea = within(editor).getByLabelText(/products JSON/i);
+    const save = within(editor).getByRole("button", { name: /사양표 저장/i });
+    expect(save).toBeEnabled();
+
+    await user.clear(textarea);
+    await user.type(textarea, "{{");
+    expect(within(editor).getByRole("status")).toHaveTextContent(/JSON 오류/);
+    expect(save).toBeDisabled();
+
+    await user.clear(textarea);
+    await user.type(textarea, '{{"product": "x"}');
+    expect(within(editor).getByRole("status")).toHaveTextContent(/배열/);
+    expect(save).toBeDisabled();
+
+    await user.click(within(editor).getByRole("button", { name: /기본값 불러오기/i }));
+    expect((textarea as HTMLTextAreaElement).value).toContain("RBLN-CR13");
+    expect(within(editor).getByText(/저장되지 않은 변경/)).toBeInTheDocument();
+    expect(save).toBeEnabled();
+  });
+
+  it("lays out every screen with a page header and task-focused panels", async () => {
+    mockDefaultApi();
+    window.sessionStorage.setItem(SESSION_TOKEN_KEY, "adm_valid");
+    const user = userEvent.setup();
+    render(<App />);
+
+    // 개요: 페이지 헤더 + 마지막 수집 시각
+    expect(await screen.findByRole("heading", { level: 2, name: "클러스터 개요" })).toBeInTheDocument();
+    expect(await screen.findByText(/마지막 수집/)).toBeInTheDocument();
+
+    // 키: 발급 패널(사이드) + 목록, 인라인 수정은 취소 가능
+    await user.click(screen.getByRole("button", { name: /^키$/i }));
+    const issuePanel = await screen.findByRole("region", { name: /새 키 발급/ });
+    expect(within(issuePanel).getByLabelText(/테넌트 ID/i)).toBeInTheDocument();
+    const keyList = screen.getByRole("region", { name: /등록된 키/ });
+    expect(await within(keyList).findByText("vk_existing")).toBeInTheDocument();
+    expect(within(keyList).getByText("25.0%")).toBeInTheDocument();
+    await user.click(within(keyList).getByRole("button", { name: "수정" }));
+    expect(within(keyList).getByLabelText("수정 RPM")).toBeInTheDocument();
+    await user.click(within(keyList).getByRole("button", { name: "취소" }));
+    expect(within(keyList).queryByLabelText("수정 RPM")).not.toBeInTheDocument();
+
+    // 사용량: 조회 조건 영역 + 캐시 적중률 KPI
+    await user.click(screen.getByRole("button", { name: /사용량/ }));
+    expect(screen.getByRole("region", { name: /조회 조건/ })).toBeInTheDocument();
+    expect(await screen.findByText("25.0%")).toBeInTheDocument();
+
+    // 가상 모델: resourceVersion + 미저장 변경 표시
+    await user.click(screen.getByRole("button", { name: /가상 모델/ }));
+    expect(await screen.findByText(/rv-vm-1/)).toBeInTheDocument();
+    expect(screen.queryByText(/저장되지 않은 변경/)).not.toBeInTheDocument();
+    await user.type(screen.getByLabelText("가상 모델 이름 0"), "-v2");
+    expect(screen.getByText(/저장되지 않은 변경/)).toBeInTheDocument();
   });
 
   it("sends Authorization and Last-Event-ID headers on SSE stream subscription", async () => {

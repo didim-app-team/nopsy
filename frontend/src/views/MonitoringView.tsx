@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { adminApi, type Schemas } from "../api/client";
+import { PageHeader } from "../components/PageHeader";
 import { TimeSeriesChart } from "../components/TimeSeriesChart";
 
 export function MonitoringView({
@@ -37,7 +38,15 @@ export function MonitoringView({
 
   return (
     <section className="view-section">
-      <h2>실시간 모니터링 (최근 30분 인메모리 버퍼)</h2>
+      <PageHeader
+        title="실시간 모니터링 (최근 30분)"
+        description="5초 주기 스크레이프 시계열과 서킷 이벤트(SSE)"
+        meta={
+          latestGw
+            ? `마지막 수집 ${new Date(latestGw.scraped_at_unix_ms).toLocaleTimeString()}`
+            : "수집 대기 중"
+        }
+      />
 
       {hasPartial && (
         <div role="alert" className="banner banner-warn">
@@ -45,6 +54,7 @@ export function MonitoringView({
         </div>
       )}
 
+      <h3 className="section-title">게이트웨이 트래픽</h3>
       <div className="two-col">
         <TimeSeriesChart
           title="게이트웨이 RPS"
@@ -86,14 +96,15 @@ export function MonitoringView({
       </div>
 
       <div className="card">
-        <div className="row-between">
-          <h3>게이트웨이 차원별 집계 ({groupBy})</h3>
-          <div className="btn-group">
+        <div className="card-header">
+          <h3>게이트웨이 차원별 집계</h3>
+          <div className="segmented" role="group" aria-label="집계 차원">
             {(["model", "tenant_id", "task"] as const).map((g) => (
               <button
                 key={g}
                 type="button"
-                className={groupBy === g ? "btn-primary" : "btn-secondary"}
+                aria-pressed={groupBy === g}
+                className={groupBy === g ? "segmented-btn segmented-btn-active" : "segmented-btn"}
                 onClick={() => void loadGroupBreakdown(g)}
               >
                 {g}
@@ -131,8 +142,12 @@ export function MonitoringView({
         )}
       </div>
 
+      <h3 className="section-title">NPU 및 배치</h3>
       <div className="card">
-        <h3>NPU 칩 및 엔드포인트 상태</h3>
+        <div className="card-header">
+          <h3>엔드포인트 상태</h3>
+          <span className="muted">{endpoints.length}개</span>
+        </div>
         <table className="data-table" data-testid="npu-endpoints-table">
           <thead>
             <tr>
@@ -171,9 +186,15 @@ export function MonitoringView({
             ))}
           </tbody>
         </table>
+      </div>
 
-        {latestNpu && latestNpu.devices.length > 0 && (
-          <table className="data-table" style={{ marginTop: "0.75rem" }}>
+      {latestNpu && latestNpu.devices.length > 0 && (
+        <div className="card">
+          <div className="card-header">
+            <h3>NPU 칩</h3>
+            <span className="muted">{latestNpu.devices.length}개</span>
+          </div>
+          <table className="data-table">
             <thead>
               <tr>
                 <th>칩 (UUID)</th>
@@ -202,8 +223,8 @@ export function MonitoringView({
               ))}
             </tbody>
           </table>
-        )}
-      </div>
+        </div>
+      )}
 
       <div className="two-col">
         <div className="card">
@@ -250,11 +271,14 @@ export function MonitoringView({
         </div>
 
         <div className="card" data-testid="circuit-live-feed">
-          <h3>실시간 서킷 이벤트 피드 (SSE)</h3>
+          <div className="card-header">
+            <h3>실시간 서킷 이벤트 피드 (SSE)</h3>
+            <span className="muted">{circuitEvents.length}건</span>
+          </div>
           {circuitEvents.length === 0 ? (
             <p className="muted">수신된 서킷 이벤트 없음</p>
           ) : (
-            <ul className="event-feed">
+            <ul className="event-feed event-feed-scroll">
               {[...circuitEvents].reverse().map((ev) => (
                 <li key={ev.seq}>
                   <code>#{ev.seq}</code> <strong>{ev.endpoint_id}</strong> —{" "}

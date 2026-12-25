@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { adminApi, type Schemas } from "../api/client";
 import { ErrorBanner } from "../components/ErrorBanner";
+import { PageHeader } from "../components/PageHeader";
 
 function formatYyyymmdd(d: Date): string {
   const y = d.getUTCFullYear();
@@ -52,47 +53,53 @@ export function UsageView() {
 
   return (
     <section className="view-section">
-      <h2>사용량 집계 (최대 35일)</h2>
+      <PageHeader
+        title="사용량 집계 (최대 35일)"
+        description="테넌트·키·모델별 요청·토큰·캐시 적중 집계 (UTC 일 단위)"
+        meta={data ? `${data.from} ~ ${data.to}` : undefined}
+      />
       <ErrorBanner error={error} onDismiss={() => setError(null)} />
 
-      <form className="card form-grid" onSubmit={onSubmit}>
-        <label>
-          시작일 (YYYYMMDD)
-          <input value={from} onChange={(e) => setFrom(e.target.value)} required />
-        </label>
-        <label>
-          종료일 (YYYYMMDD)
-          <input value={to} onChange={(e) => setTo(e.target.value)} required />
-        </label>
-        <label>
-          테넌트 ID
-          <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} placeholder="전체" />
-        </label>
-        <label>
-          키 ID
-          <input value={keyId} onChange={(e) => setKeyId(e.target.value)} placeholder="전체" />
-        </label>
-        <label>
-          모델
-          <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="전체" />
-        </label>
-        <label>
-          집계 기준
-          <select
-            value={groupBy}
-            onChange={(e) => setGroupBy(e.target.value as Schemas["UsageGroupBy"])}
-          >
-            <option value="day">일별 (day)</option>
-            <option value="key">키별 (key)</option>
-            <option value="model">모델별 (model)</option>
-          </select>
-        </label>
-        <div className="form-actions">
-          <button type="submit" className="btn-primary">
-            사용량 조회
-          </button>
-        </div>
-      </form>
+      <section className="card" aria-label="조회 조건">
+        <form className="form-grid" onSubmit={onSubmit}>
+          <label>
+            시작일 (YYYYMMDD)
+            <input value={from} onChange={(e) => setFrom(e.target.value)} required />
+          </label>
+          <label>
+            종료일 (YYYYMMDD)
+            <input value={to} onChange={(e) => setTo(e.target.value)} required />
+          </label>
+          <label>
+            테넌트 ID
+            <input value={tenantId} onChange={(e) => setTenantId(e.target.value)} placeholder="전체" />
+          </label>
+          <label>
+            키 ID
+            <input value={keyId} onChange={(e) => setKeyId(e.target.value)} placeholder="전체" />
+          </label>
+          <label>
+            모델
+            <input value={model} onChange={(e) => setModel(e.target.value)} placeholder="전체" />
+          </label>
+          <label>
+            집계 기준
+            <select
+              value={groupBy}
+              onChange={(e) => setGroupBy(e.target.value as Schemas["UsageGroupBy"])}
+            >
+              <option value="day">일별 (day)</option>
+              <option value="key">키별 (key)</option>
+              <option value="model">모델별 (model)</option>
+            </select>
+          </label>
+          <div className="form-actions">
+            <button type="submit" className="btn-primary">
+              사용량 조회
+            </button>
+          </div>
+        </form>
+      </section>
 
       {data && (
         <>
@@ -113,10 +120,21 @@ export function UsageView() {
               <span className="kpi-label">캐시 적중 수</span>
               <strong className="kpi-value">{data.totals.cache_hits.toLocaleString()}</strong>
             </div>
+            <div className="card kpi-card">
+              <span className="kpi-label">캐시 적중률</span>
+              <strong className="kpi-value">
+                {data.totals.requests > 0
+                  ? `${((data.totals.cache_hits / data.totals.requests) * 100).toFixed(1)}%`
+                  : "—"}
+              </strong>
+            </div>
           </div>
 
           <div className="card">
-            <h3>버킷별 토큰 비중 및 상세 표</h3>
+            <div className="card-header">
+              <h3>버킷별 토큰 비중 및 상세 표</h3>
+              <span className="muted">{data.buckets.length}개 버킷</span>
+            </div>
             {data.buckets.length === 0 ? (
               <p className="muted">조회 조건에 해당하는 사용량이 없습니다.</p>
             ) : (
