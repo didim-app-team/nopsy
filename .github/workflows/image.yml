@@ -1,9 +1,10 @@
 name: image
-# 버전 태그(v*)를 푸시하면 gateway·telemetry·operator 이미지를 GHCR에 올린다.
-#   ghcr.io/<owner>/nopsy-<target>:<태그>  +  :latest(가장 최근 빌드)
+# main 푸시(머지)·버전 태그(v*) 푸시 시 gateway·telemetry·operator 이미지를 GHCR에 올린다.
+#   ghcr.io/<owner>/nopsy-<target>:<v태그 | sha-<커밋>>  +  :latest(가장 최근 빌드)
 # 이미지별로 최근 3개 버전만 남기고 나머지는 삭제한다.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
 
 permissions:
@@ -37,6 +38,7 @@ jobs:
           images: ${{ env.IMAGE }}
           tags: |
             type=ref,event=tag
+            type=sha,prefix=sha-,enable=${{ github.ref_type == 'branch' }}
             type=raw,value=latest
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
