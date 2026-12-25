@@ -133,6 +133,41 @@ pub struct VirtualModelsFile {
     pub virtual_models: Vec<VirtualModel>,
 }
 
+/// 카탈로그 + 가상 모델 정합성 검증: 이름 중복, 존재하지 않는 타깃, 이종 `task` 타깃 혼입, 빈 타깃을 거부한다.
+pub fn validate_catalog(models: &[ModelSpec], virtuals: &[VirtualModel]) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    for n in models.iter().map(|m| &m.name).chain(virtuals.iter().map(|v| &v.name)) {
+        if !names.insert(n) {
+            return Err(format!("duplicate model name `{n}`"));
+        }
+    }
+    for v in virtuals {
+        if v.default_targets.is_empty() {
+            return Err(format!("virtual model `{}` has no default_targets", v.name));
+        }
+        let all = v
+            .default_targets
+            .iter()
+            .chain(v.rules.iter().flat_map(|r| r.targets.iter()));
+        for t in all {
+            let spec = models
+                .iter()
+                .find(|m| m.name == t.model)
+                .ok_or_else(|| format!("virtual model `{}` targets unknown model `{}`", v.name, t.model))?;
+            if spec.task != v.task {
+                return Err(format!(
+                    "virtual model `{}` ({:?}) targets `{}` with task {:?}",
+                    v.name, v.task, t.model, spec.task
+                ));
+            }
+        }
+        if let Some(r) = v.rules.iter().find(|r| r.targets.is_empty()) {
+            return Err(format!("virtual model `{}` rule `{}` has no targets", v.name, r.name));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

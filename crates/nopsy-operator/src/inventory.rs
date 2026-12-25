@@ -13,6 +13,7 @@ pub const DRIVER: &str = "npu.rebellions.ai";
 /// 관리자가 제품 사양을 덮어쓰는 ConfigMap(같은 네임스페이스).
 pub const SPECS_CONFIGMAP: &str = "nopsy-placement-specs";
 pub const SPECS_KEY: &str = "products.yaml";
+pub const DEFRAG_KEY: &str = "defrag.yaml";
 /// 생성한 claim(템플릿)에 붙여 소유 인스턴스(`<ns>.<cr>`)를 식별한다.
 pub const INSTANCE_LABEL: &str = "nopsy.ai/placement-instance";
 
@@ -79,6 +80,35 @@ pub fn merge_specs(base: Vec<ProductSpec>, overrides_yaml: Option<&str>) -> Vec<
         map.insert(o.product.clone(), o);
     }
     map.into_values().collect()
+}
+
+/// 사양표 목록을 파싱·검증한다(`admin` 사전 검증과 `operator`가 공유).
+pub fn parse_and_validate_specs(yaml: &str) -> Result<Vec<ProductSpec>, Vec<String>> {
+    let specs: Vec<ProductSpec> = serde_yaml::from_str(yaml).map_err(|e| vec![format!("products.yaml: {e}")])?;
+    validate_specs(&specs)?;
+    Ok(specs)
+}
+
+pub fn validate_specs(specs: &[ProductSpec]) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    for (i, s) in specs.iter().enumerate() {
+        if s.product.trim().is_empty() {
+            errs.push(format!("products[{i}].product must not be empty"));
+        }
+        if s.devices_per_card == 0 || !s.devices_per_card.is_power_of_two() {
+            errs.push(format!(
+                "products[{i}] ({}): devicesPerCard ({}) must be a power of two >= 1",
+                s.product, s.devices_per_card
+            ));
+        }
+        if !s.device_memory_gib.is_finite() || s.device_memory_gib <= 0.0 {
+            errs.push(format!("products[{i}] ({}): deviceMemoryGib must be > 0", s.product));
+        }
+        if s.dtypes.is_empty() {
+            errs.push(format!("products[{i}] ({}): dtypes must not be empty", s.product));
+        }
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1,0 +1,15 @@
+listen: 0.0.0.0:8081
+namespace: nopsy-serving
+token_file: /etc/nopsy/admin_token_sha256
+keys_secret: nopsy-gateway-keys
+routing_configmap: nopsy-routing
+catalog_configmap: nopsy-model-catalog
+placement_specs_configmap: nopsy-placement-specs
+gateway_config_file: /etc/nopsy/gateway.yaml
+valkey_url: redis://valkey:6379
+static_dir: /usr/share/nopsy/console
+scrape_interval_secs: 2
+retention_secs: 1800
+max_circuit_events: 500
+gateway_metrics_urls:
+  - http://gateway:9090/metrics

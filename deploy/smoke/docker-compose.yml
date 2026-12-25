@@ -1,4 +1,4 @@
-# 컨테이너 E2E 스모크: Mock 서빙 → gateway(이미지) → 응답. 실행: deploy/smoke/smoke.sh
+# 컨테이너 E2E 스모크: Mock 서빙·K8s → gateway·admin(콘솔 포함) → Valkey 조회·키 발급·인증. 실행: deploy/smoke/smoke.sh
 services:
   valkey:
     image: valkey/valkey:8-alpine
@@ -6,7 +6,11 @@ services:
   mock:
     image: python:3.13-alpine
     command: ["python", "/mock_upstream.py"]
-    volumes: ["./mock_upstream.py:/mock_upstream.py:ro"]
+    volumes:
+      - ./mock_upstream.py:/mock_upstream.py:ro
+      - ./keys.yaml:/seed/keys.yaml:ro
+      - ./models.yaml:/seed/models.yaml:ro
+      - keys-vol:/etc/nopsy/keys
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000')"]
       interval: 1s
@@ -19,8 +23,26 @@ services:
     ports: ["18080:8080"]
     volumes:
       - ./gateway.yaml:/etc/nopsy/gateway.yaml:ro
-      - ./keys.yaml:/etc/nopsy/keys.yaml:ro
       - ./models.yaml:/etc/nopsy/models.yaml:ro
+      - keys-vol:/etc/nopsy/keys:ro
     depends_on:
       valkey: {condition: service_healthy}
       mock: {condition: service_healthy}
+  admin:
+    build: {context: ../.., target: admin}
+    image: nopsy-admin:smoke
+    command: ["run", "--config", "/etc/nopsy/admin.yaml"]
+    ports: ["18081:8081"]
+    environment:
+      KUBECONFIG: /etc/nopsy/kubeconfig.yaml
+    volumes:
+      - ./admin.yaml:/etc/nopsy/admin.yaml:ro
+      - ./admin_token_sha256:/etc/nopsy/admin_token_sha256:ro
+      - ./kubeconfig.yaml:/etc/nopsy/kubeconfig.yaml:ro
+      - ./gateway.yaml:/etc/nopsy/gateway.yaml:ro
+    depends_on:
+      valkey: {condition: service_healthy}
+      mock: {condition: service_healthy}
+
+volumes:
+  keys-vol:

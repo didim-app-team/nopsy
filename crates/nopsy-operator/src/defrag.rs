@@ -5,16 +5,46 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::inventory::{CardInv, Inventory, NodeInv};
 
-#[derive(Debug, Clone, PartialEq)]
+fn default_one_usize() -> usize {
+    1
+}
+fn default_one_u32() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DefragConfig {
     /// 관리자 스위치(기본 꺼짐: 계획만 보고하고 실행하지 않는다).
+    #[serde(default)]
     pub enabled: bool,
     /// 한 번에 시작하는 이동 수 상한.
+    #[serde(default = "default_one_usize")]
     pub max_moves: usize,
     /// 이동 중에도 모델별로 남겨야 하는 가용 replica 수.
+    #[serde(default = "default_one_u32")]
     pub min_available: u32,
+}
+
+pub fn parse_and_validate_defrag(yaml: &str) -> Result<DefragConfig, Vec<String>> {
+    let cfg: DefragConfig = serde_yaml::from_str(yaml).map_err(|e| vec![format!("defrag.yaml: {e}")])?;
+    validate_defrag(&cfg)?;
+    Ok(cfg)
+}
+
+pub fn validate_defrag(cfg: &DefragConfig) -> Result<(), Vec<String>> {
+    let mut errs = Vec::new();
+    if cfg.max_moves == 0 {
+        errs.push("maxMoves must be >= 1".into());
+    }
+    if cfg.min_available == 0 {
+        errs.push("minAvailable must be >= 1".into());
+    }
+    if errs.is_empty() { Ok(()) } else { Err(errs) }
 }
 
 impl Default for DefragConfig {

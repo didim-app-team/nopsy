@@ -1,0 +1,105 @@
+# 가상 모델 라우팅 ConfigMap(기본은 빈 목록 — admin 콘솔 또는 kubectl로 편집, gateway가 핫 리로드).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nopsy-routing
+  namespace: nopsy-serving
+data:
+  virtual_models.yaml: |
+    virtual_models: []
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nopsy-placement-specs
+  namespace: nopsy-serving
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nopsy-admin-config
+  namespace: nopsy-serving
+data:
+  admin.yaml: |
+    listen: 0.0.0.0:8081
+    namespace: nopsy-serving
+    token_file: /etc/nopsy/admin-token/token_sha256
+    keys_secret: nopsy-gateway-keys
+    routing_configmap: nopsy-routing
+    catalog_configmap: nopsy-model-catalog
+    placement_specs_configmap: nopsy-placement-specs
+    gateway_config_file: /etc/nopsy/gateway-config/gateway.yaml
+    valkey_url: redis://valkey:6379
+    static_dir: /usr/share/nopsy/console
+    scrape_interval_secs: 5
+    retention_secs: 1800
+    max_circuit_events: 500
+---
+# 배포 시 실제 관리자 토큰의 SHA-256 hex(64자)로 교체해야 기동된다(기본값은 의도적으로 기동 거절).
+apiVersion: v1
+kind: Secret
+metadata:
+  name: nopsy-admin-token
+  namespace: nopsy-serving
+type: Opaque
+stringData:
+  token_sha256: REPLACE_WITH_64_CHAR_HEX_SHA256_OF_ADMIN_TOKEN
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nopsy-admin
+  namespace: nopsy-serving
+  labels: {app.kubernetes.io/name: nopsy-admin}
+spec:
+  # 인메모리 30분 시계열·서킷 이벤트 링 버퍼 일관성을 위해 단일 레플리카로 운용한다(ARCHITECTURE.md §1.12).
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {app.kubernetes.io/name: nopsy-admin}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: nopsy-admin}
+    spec:
+      serviceAccountName: nopsy-admin
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: admin
+          image: nopsy-admin:latest
+          imagePullPolicy: IfNotPresent
+          args: ["run", "--config", "/etc/nopsy/config/admin.yaml"]
+          env: [{name: RUST_LOG, value: info}]
+          ports:
+            - {name: http, containerPort: 8081}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: config, mountPath: /etc/nopsy/config, readOnly: true}
+            - {name: admin-token, mountPath: /etc/nopsy/admin-token, readOnly: true}
+            - {name: gateway-config, mountPath: /etc/nopsy/gateway-config, readOnly: true}
+      volumes:
+        - name: config
+          configMap: {name: nopsy-admin-config}
+        - name: admin-token
+          secret: {secretName: nopsy-admin-token}
+        - name: gateway-config
+          configMap: {name: nopsy-gateway-config}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nopsy-admin
+  namespace: nopsy-serving
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: nopsy-admin}
+  ports: [{name: http, port: 80, targetPort: http}]

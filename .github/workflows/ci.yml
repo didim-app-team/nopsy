@@ -22,6 +22,27 @@ jobs:
       - run: cargo clippy -p nopsy-gateway --features ml-onnx --all-targets -- -D warnings
       - run: cargo test -p nopsy-gateway --features ml-onnx --lib
 
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - working-directory: frontend
+        run: |
+          npm ci
+          npm run check:openapi
+          npm run lint
+          npm test
+          npm run build
+          npx playwright install --with-deps chromium
+          npm run test:e2e
+
   integration:
     runs-on: ubuntu-latest
     services:
@@ -49,6 +70,9 @@ jobs:
           cluster_name: nopsy-test
           node_image: kindest/node:v1.34.0
       - run: cargo test -p nopsy-operator --test kind -- --include-ignored
+        env:
+          NOPSY_TEST_KUBE_CONTEXT: kind-nopsy-test
+      - run: cargo test -p nopsy-admin --test kind -- --include-ignored
         env:
           NOPSY_TEST_KUBE_CONTEXT: kind-nopsy-test
 

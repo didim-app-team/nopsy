@@ -187,9 +187,9 @@ pub(crate) async fn delete_stale_warmups(client: &Client, ns: &str, model: &str,
     Ok(())
 }
 
-/// 한 번의 조정. 반환값은 다음 재조정까지의 대기.
+/// 한 번의 조정. 반환값은 다음 재조정까지의 대기. `nopsy-placement-specs`의 `defrag.yaml`이 있으면 환경변수보다 우선한다.
 pub async fn reconcile_once(nm: &NopsyModel, client: &Client) -> Result<Duration, Error> {
-    reconcile_once_with(nm, client, &crate::auto::defrag_config()).await
+    reconcile_inner(nm, client, None).await
 }
 
 /// `reconcile_once` + 조각모음 설정 주입(테스트·임베딩용). 수동 모드는 설정을 쓰지 않는다.
@@ -198,8 +198,16 @@ pub async fn reconcile_once_with(
     client: &Client,
     defrag: &crate::defrag::DefragConfig,
 ) -> Result<Duration, Error> {
+    reconcile_inner(nm, client, Some(defrag)).await
+}
+
+async fn reconcile_inner(
+    nm: &NopsyModel,
+    client: &Client,
+    defrag_override: Option<&crate::defrag::DefragConfig>,
+) -> Result<Duration, Error> {
     if nm.spec.is_auto() {
-        return crate::auto::reconcile_auto(nm, client, defrag).await;
+        return crate::auto::reconcile_auto(nm, client, defrag_override).await;
     }
     let ns = nm.namespace().ok_or(Error::NoNamespace)?;
     let name = nm.name_any();

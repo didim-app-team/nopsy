@@ -957,3 +957,52 @@ async fn auto_waiting_model_triggers_defrag_move_request_only_when_enabled() {
     let req: Value = serde_json::from_str(a.as_str().unwrap()).unwrap();
     assert_eq!(req, json!({"revision": 1, "cards": ["n1-card1"]}));
 }
+
+#[tokio::test]
+async fn defrag_yaml_in_configmap_overrides_env_while_absent_uses_default() {
+    let fake = Fake::default();
+    put_inventory(&fake, &[("n1", 2)]);
+    put_claim(&fake, "c-a", "n1", &["rbln0"], "nopsy-serving.small-a2");
+    put_claim(&fake, "c-b", "n1", &["rbln4"], "nopsy-serving.small-b2");
+    let small = |name: &str, card: &str| {
+        let mut c = auto_cr(json!({"replicas": 1}));
+        c["metadata"]["name"] = json!(name);
+        c["status"] = json!({"phase": "Ready", "placement": {"specKey": "x", "revision": 0,
+            "selected": {"product": "RBLN-CA25", "groupSize": 1, "replicas": 1, "spansCards": false,
+                         "cards": [card], "nodes": ["n1"], "rationale": "r"}}});
+        c
+    };
+    let base = "/apis/nopsy.ai/v1alpha1/namespaces/nopsy-serving/nopsymodels";
+    fake.put(&format!("{base}/small-a2"), small("small-a2", "n1-card0"));
+    fake.put(&format!("{base}/small-b2"), small("small-b2", "n1-card1"));
+    let mut big = auto_cr(json!({"replicas": 1}));
+    big["spec"]["placement"]["profile"]["paramsB"] = json!(40);
+    big["metadata"]["name"] = json!("big-cm");
+    let big_path = format!("{base}/big-cm");
+    fake.put(&big_path, big);
+    let load = |f: &Fake| -> NopsyModel { serde_json::from_value(f.get(&big_path).unwrap()).unwrap() };
+    let client = fake.client();
+
+    // 1. defrag.yaml 없음(환경변수도 기본 off) → reconcile_once는 이동 어노테이션을 쓰지 않는다.
+    fake.put(
+        "/api/v1/namespaces/nopsy-serving/configmaps/nopsy-placement-specs",
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"nopsy-placement-specs"},
+               "data":{"products.yaml":"- {product: RBLN-CA25, devicesPerCard: 4, deviceMemoryGib: 16.0, allowCardSplit: true, dtypes: [fp16, bf16, int8]}\n"}}),
+    );
+    reconcile_once(&load(&fake), &client).await.unwrap();
+    assert!(fake.get(&format!("{base}/small-a2")).unwrap()["metadata"]["annotations"].is_null());
+
+    // 2. defrag.yaml(enabled: true) 추가 → 환경변수가 꺼져 있어도 ConfigMap이 우선해 이동 어노테이션 기록!
+    fake.put(
+        "/api/v1/namespaces/nopsy-serving/configmaps/nopsy-placement-specs",
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"nopsy-placement-specs"},
+               "data":{
+                   "products.yaml":"- {product: RBLN-CA25, devicesPerCard: 4, deviceMemoryGib: 16.0, allowCardSplit: true, dtypes: [fp16, bf16, int8]}\n",
+                   "defrag.yaml":"enabled: true\nmaxMoves: 1\nminAvailable: 1\n"
+               }}),
+    );
+    reconcile_once(&load(&fake), &client).await.unwrap();
+    let a =
+        fake.get(&format!("{base}/small-a2")).unwrap()["metadata"]["annotations"]["nopsy.ai/placement-move"].clone();
+    assert!(a.is_string(), "expected defrag.yaml to enable move request, got {a}");
+}

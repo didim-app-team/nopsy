@@ -1,0 +1,49 @@
+[package]
+name = "nopsy-admin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "nopsy_admin"
+
+[[bin]]
+name = "nopsy-admin"
+path = "src/main.rs"
+
+[dependencies]
+nopsy-common.workspace = true
+nopsy-operator.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+http.workspace = true
+k8s-openapi.workspace = true
+kube.workspace = true
+notify.workspace = true
+redis.workspace = true
+reqwest.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+utoipa.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+nopsy-gateway = { path = "../nopsy-gateway" }
+tempfile.workspace = true
+tower.workspace = true
+tower-test = "0.4"

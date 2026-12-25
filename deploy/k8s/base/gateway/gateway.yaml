@@ -10,6 +10,7 @@ data:
     valkey_url: redis://valkey:6379
     keys_file: /etc/nopsy/keys/keys.yaml
     models_file: /etc/nopsy/models/models.yaml
+    virtual_models_file: /etc/nopsy/routing/virtual_models.yaml
     health_routing: true                 # 엔드포인트는 telemetry 스냅샷(Valkey)에서 발견
     cache: {}                            # Exact 캐시 기본값(L1 + Valkey L2)
     audit_log: "-"
@@ -72,6 +73,7 @@ spec:
             - {name: config, mountPath: /etc/nopsy/config, readOnly: true}
             - {name: keys, mountPath: /etc/nopsy/keys, readOnly: true}
             - {name: models, mountPath: /etc/nopsy/models, readOnly: true}
+            - {name: routing, mountPath: /etc/nopsy/routing, readOnly: true}
       volumes:
         - name: config
           configMap: {name: nopsy-gateway-config}
@@ -79,6 +81,8 @@ spec:
           secret: {secretName: nopsy-gateway-keys}
         - name: models
           configMap: {name: nopsy-model-catalog}
+        - name: routing
+          configMap: {name: nopsy-routing}
 ---
 apiVersion: v1
 kind: Service

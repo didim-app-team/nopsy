@@ -21,6 +21,7 @@
 | **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 완료 |
 | **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 완료 (실 RoCE 1P1D 스모크 제외) |
 | **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | **완료** — 7.1~7.3 배치, 7.4 검증·성적표, 7.5 조각화 방지·재배치(실장비·실 DRA 스모크는 보류) |
+| **M8** | 관리 API(backend) + 관리 콘솔(frontend): 사용량·실시간 모니터링·NPU·모델 조회, 키·가상 모델·`NopsyModel`·배치 운영 설정 편집 | `crates/nopsy-admin`, `frontend/`, `deploy/k8s/base/admin/` | 계획 |
 
 ---
 
@@ -91,6 +92,26 @@
   - 7.5: 예방(best-fit)은 플래너, 이동은 대상 CR 어노테이션 요청(`nopsy.ai/placement-move`). 카드 안 그룹만 이동하며 같은 네임스페이스의 `auto` 모델만 대상이다. 대기 모델이 생기면 이동 계획을 지표로 보고하고, 실제 요청은 `NOPSY_DEFRAG=on` 옵트인(기본 꺼짐).
   - 검증 범위: 재고·플래너·판정은 픽스처 테이블 테스트, 조정 루프는 가짜 API 서버, 생성한 DRA claim(CEL `sid in [...]`)은 kind 실 API 서버 admission으로 확인한다. 실제 NPU·`npu.rebellions.ai` 드라이버가 게시하는 `ResourceSlice`·할당·vLLM 지표 수집·Warm-up 측정은 실장비에서 아직 확인하지 못했다.
 
+### M8. 관리 API(`nopsy-admin`) + 관리 콘솔(`frontend/`) (완료)
+목표: 운영자가 브라우저에서 사용량·NPU·모델 상태를 보고, 키·가상 모델·`NopsyModel`을 편집한다. 별도 DB를 두지 않고 기존 선언형 정본(키 `Secret`, `nopsy-routing` `ConfigMap`, `NopsyModel` CR)과 Valkey를 읽고 쓰는 **편집기**로 만든다 — 반영은 기존 핫 리로드·조정 루프가 맡는다(ARCHITECTURE.md §1.12, §3.11).
+- **결정 사항**: backend는 Rust 크레이트 `crates/nopsy-admin`(`axum`, `nopsy-common`·Valkey·`kube-rs` 재사용), frontend는 React + Vite + TypeScript SPA(정적 빌드를 `nopsy-admin` 이미지에 내장해 같은 출처로 서빙), 인증은 `Secret`의 정적 admin 토큰(단일 역할). 참고한 유사 제품: LiteLLM Admin UI(키 발급·예산·모델 관리, 일괄 작업은 확인 문구 입력 후 삭제).
+- **Step 8.1 골격·인증·조회 API**: `nopsy-admin` 크레이트·`DESIGN.md`, admin 리스너(ClusterIP 전용), 정적 토큰 Bearer 인증(SHA-256 해시 상수 시간 비교, 토큰 파일 핫 리로드), OpenAPI 스키마(`utoipa`) 생성. 조회: 사용량(`nopsy:usage:*`, 테넌트·키·모델·기간 ≤ 35일 집계), 키 현황(시크릿 해시 제외 + 당일 사용량·예산 소진율·현재 `inflight`), NPU 엔드포인트(`nopsy:health:endpoint:*`), 모델(`NopsyModel` `status`·카탈로그), 가상 모델.
+  - **Verify**: 토큰 없음·불일치 `401`, 응답에 `secret_sha256`·토큰 원문 부재 단언, 인메모리 Valkey Fake로 일자 경계·기간 상한 초과 `400`·모델별 합산 테이블 테스트, Mock API 서버(`tower-test`)로 CR 목록·상태 매핑 테스트.
+- **Step 8.2 키 편집**: 키 발급(`key_id`·시크릿 생성, 토큰 `nopsy_<key_id>_<secret>`은 **응답에서 한 번만** 반환, 저장은 해시만)·한도/허용 모델/정책 수정·폐기(삭제)·시크릿 재발급. 키 `Secret`의 `keys.yaml`을 읽고-고치고-쓰기(`resourceVersion` 낙관적 동시성, 충돌 시 `409`)로 갱신하고 gateway는 기존 파일 워처로 반영한다.
+  - **Verify**: 발급 토큰이 gateway `StaticKeyStore` 인증을 통과하는 왕복 테스트, 동시 수정 충돌 `409`, 중복 `key_id`·미등록 모델·음수 한도 `400`, 변경 감사 로그에 시크릿 부재 단언. kind 통합 테스트로 발급 → gateway 반영(Secret 볼륨 동기화 지연 포함 상한 내) 확인.
+- **Step 8.3 가상 모델·`NopsyModel` 편집**: `nopsy-routing`의 `virtual_models.yaml` 편집(gateway 로드 검증과 **같은 검증 함수**로 사전 거절 — 이종 `task`·카탈로그에 없는 타깃), `NopsyModel` 생성·수정·삭제(operator `validate`와 같은 함수로 사전 검사 후 CR만 쓴다. 하위 리소스는 건드리지 않음, §1.10). 삭제와 `replicas: 0`은 확인 단계 필수(API는 `confirm` 필드 요구). 공유 검증 함수가 `nopsy-gateway`·`nopsy-operator` 의존을 끌고 오면 순수 검증부만 `nopsy-common`으로 옮긴다.
+  - **Verify**: 잘못된 가상 모델·CR이 쓰기 전에 `400`(사유 포함)으로 거절, 정상 CR 쓰기 후 operator 조정 진입(Mock API 서버), admin이 `Deployment`·`Job` 등 하위 리소스에 쓰기 호출을 하지 않음 단언(RBAC도 CR·`nopsy-routing`·키 `Secret`으로 한정).
+- **Step 8.4 인메모리 30분 시계열 모니터링·이벤트·운영 설정**: 외부 TSDB 없이 `admin`이 기동 시점부터 백그라운드에서 각 컴포넌트 `/metrics`를 `5s` 주기로 스크레이프(라벨 기반 Pod IP 발견: gateway `:9090`, telemetry `:9400`, operator `:9090`)하고 `nopsy:events:circuit` Pub/Sub를 상시 구독해 **고정 크기 인메모리 링 버퍼(`VecDeque`)**에 최근 `30m`(지표 기본 `360`슬롯, 서킷 이벤트 최대 `500`건 + `30m` 만료, 설정 가능)만 보관한다. 카운터·히스토그램은 직전 스크레이프와의 차이로 초당 요청·에러 비율·p50/p95 지연·TTFT·캐시 적중률·가드레일 판정·쿼터 거절·폴백을 계산하며(gateway 레플리카 합산), NPU(`rbln_npu_*`, `nopsy_endpoint_*`)·배치(`nopsy_placement_*`) 시계열과 함께 `?since_unix_ms=` 증분 조회를 지원한다. 서킷 이벤트 SSE는 접속·재연결(`Last-Event-ID`) 시 버퍼 내 최근 30분 이력을 먼저 리플레이한 뒤 실시간 이벤트를 이어 보낸다. 운영 설정: gateway 설정 조회(비밀 값 가림), 배치 사양표 `nopsy-placement-specs` 편집(operator 파서로 사전 검증), 수동 재배치(`nopsy.ai/placement-move` 어노테이션 쓰기), 조각모음 스위치(`nopsy-placement-specs`의 `defrag.yaml`을 operator가 환경변수 `NOPSY_DEFRAG*`보다 우선 읽도록 확장).
+  - **Verify**: 픽스처 `/metrics` 연속 스크레이프 → 비율·분위수 계산(카운터 리셋 시 해당 구간 제외), 링 버퍼 상한(`360`개/`500`건) 및 `30m` 경과 항목 자동 퇴출·`since_unix_ms` 증분 반환 테이블 테스트, 대상 일부 실패 시 `partial: true`, Valkey Fake Pub/Sub → 버퍼 적재 후 신규 SSE 클라이언트 접속/재연결(`Last-Event-ID`) 시 이력 리플레이 + 실시간 전달 확인, gateway 설정 비밀번호 가림, 잘못된 `products.yaml`·`defrag.yaml` `400`, operator `defrag.yaml` 우선 적용 검증.
+- **Step 8.5 관리 콘솔**: `frontend/`와 `DESIGN.md`. 화면: 개요(초당 요청·에러 비율·p95 지연·캐시 적중률·서킷 상태 요약 + 미니 추이), 모니터링(게이트웨이·NPU 칩별·배치 최근 30분 시계열 차트 + 서킷 이벤트 마커·실시간 피드; 진입 시 서버 30분 버퍼 전체 로드 후 `since_unix_ms` 증분 갱신), 사용량(기간·테넌트·키·모델 필터, 표·차트), 키(목록·발급·수정·폐기, 발급 토큰 1회 표시 후 재조회 불가), 가상 모델(규칙·타깃 편집, 저장 전 서버 검증 결과 표시), 모델(`NopsyModel` 상태·`placement` 성적표·재배치 요청·편집), 운영 설정(gateway 설정 조회, 사양표·조각모음 스위치 편집). API 타입은 8.1 OpenAPI에서 생성한다(수기 타입 금지). 토큰은 `sessionStorage`에만 둔다.
+  - **Verify**: Vitest + Testing Library 컴포넌트 테스트(폼 검증, 서버 `400`/`409` 표시, 토큰 1회 표시, 초기 30분 시계열 렌더링 및 증분 병합, `partial` 지표 경고 표시), Playwright E2E(Mock admin API 대상 로그인 → 30분 차트 즉시 표시 → 키 발급 → 목록 반영, 삭제 확인 문구 없이는 삭제 버튼 비활성, 서킷 이벤트 수신 시 차트·NPU 화면 갱신).
+- **Step 8.6 배포·CI**: `deploy/k8s/base/admin/`(Deployment[`replicas: 1`, 인메모리 버퍼 일관성]·Service·ServiceAccount·최소 RBAC·admin 토큰 `Secret`), 멀티스테이지 `Dockerfile`(frontend 빌드 → Rust 바이너리에 정적 파일 포함), CI에 frontend lint·test·build와 이미지 빌드 대상 추가, `deploy/SETUP.md` 접근 방법(`kubectl port-forward` 또는 내부 Ingress) 추가.
+  - **Verify**: `kustomize build`·`kubeconform` 통과, 컨테이너 스모크(admin → Valkey 조회 → 키 발급 → gateway 인증 성공).
+- **범위 밖(M8)**: 30분 초과 장기 시계열·디스크 영속 저장(TSDB 미도입 — 장기 보관은 Prometheus·Grafana를 별도로 붙인다), 다중 사용자·역할(RBAC)·SSO, `AuditRecord` 검색(외부 수집 위임), gateway 설정 편집, 테넌트별 비용·전력 귀속(§3 항목 6 RSMD 전력 연동 후), 알림.
+- **구현 결과·계획 대비 차이 (2026-12)**:
+  - 8.1~8.4: `crates/nopsy-admin`(`axum` + `utoipa` OpenAPI 3.1 + `kube-rs` + Valkey)을 추가하고, 순수 카탈로그 검증 함수(`validate_catalog`)를 `nopsy-common`으로 추출해 `gateway`·`admin`이 공유한다. `operator`는 `nopsy-placement-specs`의 `defrag.yaml`이 있으면 `NOPSY_DEFRAG*` 환경변수보다 우선 적용한다. 기동 시점부터 5초 주기 `/metrics` 스크레이프와 `nopsy:events:circuit` Pub/Sub를 고정 용량 인메모리 `VecDeque`(30분 `360`슬롯 / 이벤트 `500`건)에 적재하며, 카운터 리셋 구간 제외·히스토그램 선형 보간(p50/p95)·`Last-Event-ID` SSE 이력 리플레이를 검증했다.
+  - 8.5~8.6: `frontend/`(React 19 + Vite + TypeScript)는 `openapi-typescript` 생성 타입만 사용해 7개 화면과 `fetch` 스트림 기반 인증 SSE 리더를 구현했다(Vitest + Testing Library 및 Playwright Chromium E2E 통과). `deploy/k8s/base/admin/`(이름 한정 최소 `Role`, `replicas: 1`), 멀티스테이지 `Dockerfile`(`frontend/dist` 내장), CI(`frontend`·`kind`·`smoke`), 컨테이너 스모크(`admin` 콘솔 서빙 → Valkey 조회 → 키 발급 → `gateway` 핫 리로드 인증)까지 검증 완료.
+
 
 ---
 
@@ -110,9 +131,10 @@
    - `Qwen3-VL` Disaggregated Encoder(NIXL, 현재 Beta → 정식화 시 도입), EAGLE-3·suffix 등 speculative decoding 프로파일, 재컴파일 없는 `kvcache_num_blocks` 사후 조정 CLI 연동, 고위험 테넌트용 `Llama-Guard-4-12B` 멀티모달 안전 판정 연동.
 6. **하이브리드 클라우드 폴백 및 전성비 벤치마크 (Post-M5)**:
    - 온프레미스 NPU 포화 시 외부 LLM Spillover 정책, `RSMD` 전력 연동 `tok/s/W` 회귀 벤치마크 도구.
-7. **Admin UI·API 별도 계획 (Post-M5, 착수 전 별도 문서화)**:
-   - 사용량 조회(`nopsy:usage:*` 읽기 전용 API, 테넌트·키·모델·기간별), 키·예산 현황, NPU 상태 대시보드, `admin` 인증 모델.
-   - NPU 사용량의 테넌트별 비용·전력 귀속(`RSMD` 전력 연동)도 이 계획에서 함께 다룬다. 당분간은 Grafana(`/metrics`)와 `AuditRecord` 외부 수집으로 대체한다.
+7. **Admin UI·API → M8로 계획 확정 (§2 M8)**. 남은 미결정:
+   - GitOps(Argo CD 등)가 키 `Secret`·`nopsy-routing`·`NopsyModel`을 함께 관리하면 admin 변경이 되돌려진다. admin을 해당 리소스의 단독 작성자로 둘지, GitOps `ignoreDifferences`로 나눌지 배포 환경 확정 시 정한다.
+   - 정적 토큰 단일 역할의 한계(누가 바꿨는지 구분 불가) — 다중 운영자가 생기면 읽기 전용 `viewer` 토큰 또는 OIDC로 확장.
+   - NPU 사용량의 테넌트별 비용·전력 귀속은 RSMD 전력 연동(항목 6) 후 M8 화면에 추가한다.
 8. **`NopsyModel` 자동 확장 (Post-M6)**:
    - `vllm_queue_waiting` 등 `telemetry` 지표 기반 replica 자동 조정과 Cold Compile 시간을 고려한 확장 정책.
 9. **RSMD 필드·DRA CDI 매핑 실장비 검증 (M2 이후, NPU 배포 시)**:

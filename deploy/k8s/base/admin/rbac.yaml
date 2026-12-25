@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: nopsy-admin
+  namespace: nopsy-serving
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: nopsy-admin
+  namespace: nopsy-serving
+rules:
+  - apiGroups: [nopsy.ai]
+    resources: [nopsymodels]
+    verbs: [get, list, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [nopsy-routing, nopsy-placement-specs]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [nopsy-model-catalog]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [nopsy-gateway-keys]
+    verbs: [get, update]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [nopsy-admin-token]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: nopsy-admin
+  namespace: nopsy-serving
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: nopsy-admin
+subjects:
+  - kind: ServiceAccount
+    name: nopsy-admin
+    namespace: nopsy-serving

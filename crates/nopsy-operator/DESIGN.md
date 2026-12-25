@@ -80,7 +80,7 @@
 
 - 조정 흐름(`auto`): 검증 → 재고 읽기(DRA가 없으면 404 = 빈 재고) → `decide` → 재배치 어노테이션 → 선택으로 렌더·관측 → 현재 선택의 Warm-up 실패면 `decide`로 다음 후보를 고르고 다시 렌더(한 조정 안에서 최대 `MAX_ATTEMPTS`회) → 적용·`status` → 할당 검증·성적표 → 지표. 후보가 없으면 `Pending`(재고 변화를 30s 간격으로 재확인하고 `defrag` 계획), 시도 소진이면 `Degraded`(기존 Deployment 유지).
 - 재배치: `moving`은 새 템플릿 기준 전 replica가 Ready가 될 때까지 유지한다(Deployment `observedGeneration`이 최신이 아니면 Ready 0으로 본다). 이동이 끝나고 Ready가 된 뒤에만 쓰지 않는 claim 템플릿·이전 해시 Warm-up Job을 지운다. 어노테이션 값이 이미 적용된 리비전이면 무시한다.
-- 조각모음은 같은 네임스페이스의 `auto` 모델만 대상으로 하며, 계획은 항상 지표(`defrag_moves_planned`)로 보고하되 어노테이션 쓰기는 `NOPSY_DEFRAG=on`일 때만 한다(`NOPSY_DEFRAG_MAX_MOVES` 기본 1, `NOPSY_DEFRAG_MIN_AVAILABLE` 기본 1).
+- 조각모음은 같은 네임스페이스의 `auto` 모델만 대상으로 하며, 계획은 항상 지표(`defrag_moves_planned`)로 보고하되 어노테이션 쓰기는 ConfigMap `nopsy-placement-specs`의 `defrag.yaml`(`enabled`·`maxMoves`·`minAvailable`)이 있으면 그 값을 우선하고, 없으면 환경변수 `NOPSY_DEFRAG=on`(`NOPSY_DEFRAG_MAX_MOVES` 기본 1, `NOPSY_DEFRAG_MIN_AVAILABLE` 기본 1)을 따른다.
 - Warm-up 측정: `task: chat`이면 Warm-up 스크립트가 `/health` 성공 후 `/v1/completions` 2회(1토큰·65토큰)로 TTFT와 ITL(= (T65−T1)/64)을 재서 `/dev/termination-log`에 `ttft_ms=… itl_ms=…`로 쓴다(측정 실패는 Warm-up 실패가 아니다). operator는 Job Pod 종료 메시지를 읽는다. 이미지에 `curl`·`awk`가 필요하다.
 
 ## 가정·한계

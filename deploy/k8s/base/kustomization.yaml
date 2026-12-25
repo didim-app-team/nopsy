@@ -8,4 +8,5 @@ resources:
   - valkey
   - gateway
   - telemetry
+  - admin
 # 이미지 레지스트리·태그는 오버레이에서 `images:`로 치환한다.

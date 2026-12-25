@@ -17,6 +17,7 @@
 9. **태스크·모달리티 경계 및 미디어 비신뢰 원칙**: 모든 등록 모델과 가상 모델은 단일 `task`(`chat` | `embedding` | `rerank` | `audio_transcription`)와 허용 입력 `modalities`(`text`, `image`, `audio`)를 선언하며, 엔드포인트 태스크 불일치나 미허용 모달리티 입력은 업스트림 호출 전에 `400`으로 거절한다. 이미지 입력(`image_url`)은 SSRF 방지를 위해 인라인 `data:` URI와 명시적 허용 호스트(`allowed_image_hosts`)만 통과시키고 사설·메타데이터 IP 대역 연결을 차단한다(§3.9).
 10. **서빙 리소스 단일 소유권 계약**: `vllm-rbln` 서빙 워크로드는 `NopsyModel` CR로만 선언하며, `operator`가 그 하위 리소스(DRA `ResourceClaimTemplate`, Warm-up `Job`, `Deployment`, `Service`, 컴파일 캐시 PVC, 모델 카탈로그 `ConfigMap`)의 유일한 생성·변경 주체다. NPU 제품과 `--model-impl`·장치 수·병렬화 조합이 `vllm-rbln` 제약(§1.1, §3.10)을 어기는 CR은 리소스를 만들기 전에 거절하고 `status`에 사유를 기록한다.
 11. **재고 기반·카드 경계 정렬 배치 계약 (M7)**: 자동 배치(`spec.placement.mode: auto`)는 추측이 아니라 클러스터가 게시한 가속기 재고(DRA `ResourceSlice`)와 제품 사양표에만 근거한다. 하나의 RSD 그룹(텐서 병렬 단위)은 같은 카드 안에서 끝나는 배치를 우선하고, 카드를 넘어야 할 때도 노드 경계는 넘지 않는다. 카드 식별 정보를 얻을 수 없으면 카드 정렬을 가정하지 않고 사유를 `status`에 남긴다. 컴파일 전 메모리 적합 판정은 근사치이므로 최종 판정은 Warm-up `Job` 성공 여부로 하며, 수동 지정(`manual`)은 언제나 우선한다. 배치는 계획으로 끝나지 않고 실제 할당·실측과 대조해 `status.placement`에 기록하며(판정은 사용률이 아니라 지연 SLO 준수·KV 한계 근접/선점·Warm-up 측정 대비 열화이며, `tok/s/W` 판정은 RSMD 전력 연동 후속), 재배치(조각모음)는 새 위치가 Ready가 된 뒤에만 기존 Pod를 비우고 모델별 최소 가용 replica를 지킨다.
+12. **관리 평면 비소유 편집 계약 (M8)**: `admin`은 자체 저장소를 두지 않고 기존 정본(키 `Secret`의 `keys.yaml`, `nopsy-routing` `ConfigMap`, `nopsy-placement-specs` `ConfigMap`, `NopsyModel` CR과 그 재배치 어노테이션)만 쓰며, 실제 반영은 `gateway` 핫 리로드와 `operator` 조정에 맡긴다. `admin`은 §1.10의 하위 리소스를 만들거나 고치지 않는다. 모든 쓰기는 소비자(`gateway`·`operator`)와 같은 검증 함수를 통과해야 하며 실패 시 쓰지 않는다. `VirtualKey` 시크릿은 발급 응답에서 한 번만 원문을 돌려주고 이후 어디에도(API 응답·로그·감사 기록) 원문·해시를 노출하지 않는다. `admin` 리스너는 공개 인그레스에 두지 않으며(ClusterIP 전용, §1.3) admin 토큰 없이는 조회도 거절한다. 모니터링은 외부 TSDB·디스크 영속 저장소를 두지 않고 `admin` 프로세스 내 **유한 크기 인메모리 링 버퍼**(기본 최근 `30m`, 이벤트 건수 상한 포함)에만 기동 시점부터 상시 수집·보관한다(`admin`은 단일 레플리카로 운용하며 재시작 시 버퍼는 초기화된다; 새 지표 계약을 만들지 않고 §3.5·§3.8·§3.10 지표를 그대로 쓴다).
 
 ---
 
@@ -31,6 +32,8 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 | `gateway` | `crates/nopsy-gateway/` | Rust (`axum`, `hyper`, `tokio`) | OpenAI·Cohere Rerank·Ollama 호환 인그레스, `VirtualKey` 인증·쿼터·일 단위 사용량 집계·Prometheus 메트릭, 멀티모달 검증 및 2단계 스트리밍 가드레일, 3계층 캐시(L1/L2/L3), 규칙 기반 모델 라우팅·폴백, Prefix-Affinity & 헬스 인식 엔드포인트 라우팅 |
 | `telemetry` | `crates/nopsy-telemetry/` | Rust (`tonic`, OTel) | 노드별 `RSMD` gRPC 및 Kubelet `PodResourcesLister` 수집, Pod별 NPU 상태 스냅샷을 `Valkey`로 발행, Prometheus/OTLP 메트릭 익스포트 |
 | `operator` | `crates/nopsy-operator/` | Rust (`kube-rs`, `k8s-openapi`) | `NopsyModel` CRD 정의·검증, NPU 제품별 서빙 인자·DRA claim 매핑, Warm-up `Job` → `Deployment` 순서 제어, 모델 카탈로그 `ConfigMap` 생성, (M6) llm-d 기반 P/D 풀 렌더링 |
+| `admin` (M8) | `crates/nopsy-admin/` | Rust (`axum`, `kube-rs`) | 관리 API: 사용량·키·NPU·모델 조회, 키 `Secret`·`nopsy-routing`·`NopsyModel` 편집(§1.12, §3.11), 콘솔 정적 파일 서빙 |
+| `console` (M8) | `frontend/` | TypeScript (React, Vite) | 관리 콘솔 SPA. `admin` API만 호출하며 빌드 산출물은 `admin` 이미지에 포함 |
 | `deploy` | `deploy/k8s/base/` | Kustomize (K8s) | `NopsyModel` CRD·`operator`·`gateway`·`telemetry`·`Valkey` 매니페스트와 태스크별 `NopsyModel` 샘플(LLM·VLM·Pooling·Whisper). 하부 클러스터·드라이버·NPU Operator(DRA)는 Rebellions `RCNS`가 제공하며 Nopsy 범위 밖이다. |
 
 ---
@@ -90,7 +93,7 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
   - `nopsy:usage:{tenant_id}:{key_id}:{yyyymmdd}` (`Hash`, UTC 기준 일자, `TTL 35d`): 필드 `{model}:requests`, `{model}:prompt_tokens`, `{model}:completion_tokens`, `{model}:cache_hits`. `model`은 `ModelRouter`가 선택한 실제 모델(`resolved_model`)이다.
   - 갱신은 TPM 정산과 **동일한 Lua 스크립트**에서 `HINCRBY`로 수행해 추가 왕복을 만들지 않는다. 캐시 적중(`HIT_*`) 응답은 `requests`·`cache_hits`만 증가시키고 토큰은 집계·예산에서 제외한다(NPU 미사용).
   - `daily_token_budget`(생략 또는 `0` = 무제한)은 키 단위 당일 `prompt_tokens + completion_tokens` 합계가 한도 이상이면 승인 단계에서 `429`(`code: "daily_budget_exceeded"`)로 거절한다. 이미 진행 중인 요청은 중단하지 않으므로 한도는 최대 동시 요청분만큼 초과될 수 있다(소프트 상한).
-  - 집계 조회 API·UI는 본 계약 범위 밖이며 별도 관리 UI 계획으로 분리한다([ROADMAP.md](ROADMAP.md) §3). 장기 보관·정밀 분석은 `AuditRecord` 외부 수집(OTLP Log)에 위임한다.
+  - 집계 조회 API·UI는 `admin`(§3.11, M8)이 제공한다. 장기 보관·정밀 분석은 `AuditRecord` 외부 수집(OTLP Log)에 위임한다.
 
 ### 3.3 3계층 캐시 키 및 벡터 페이로드 스키마
 
@@ -413,3 +416,30 @@ status:
 - **배치 검증·성적표·재배치 (M7)**: `status.placement.conditions`의 `Allocated`는 실제 `ResourceClaim` 할당이 계획(노드·카드·그룹 크기)과 다르면 `False`와 사유를 남긴다. `status.placement.report`는 서빙 Pod의 vLLM `/metrics`(API 서버 Pod 프록시)와 Warm-up 측정(`task: chat`일 때 Warm-up 스크립트가 종료 메시지로 남기는 TTFT·ITL)으로 `Pass|Warn|Unknown`을 판정하며, KV 사용률 ≥ 90%·선점 발생·SLO 초과·Warm-up 대비 ITL 2배 이상 열화는 `Warn`이다. 지표는 operator `/metrics`(`NOPSY_OPERATOR_METRICS_ADDR`, 기본 `0.0.0.0:9090`)의 `nopsy_placement_*`이다. 재배치 요청은 대상 CR 어노테이션 `nopsy.ai/placement-move: {"revision": n, "cards": [...]}`이며 리비전이 `status.placement.revision`보다 클 때만 채택한다(같은 크기의 카드 내 그룹만, 목적지는 빈 카드, replica 1개는 현재 카드와 겹치지 않아야 함). 채택하면 `moving: true`로 새 카드에 `maxSurge 1`로 먼저 띄운 뒤 옛 Pod를 내리며, spec 해시가 같으므로 Warm-up 없이 컴파일 캐시를 재사용한다. 대기 중(`Pending`)인 `auto` 모델이 같은 네임스페이스의 `auto` 모델 이동으로 풀리면 이동 계획을 지표로 보고하고, 관리자 스위치 `NOPSY_DEFRAG=on`일 때만 위 어노테이션을 써서 실행한다(기본 꺼짐, 동시 이동 1건, 최소 가용 replica 1).
 - **조정(Reconcile) 순서**: `observedSpecHash`(= `SHA256(image || source || npu || engine || task)`)가 바뀌면 ① 캐시 PVC 확보(삭제 시 보존) → ② 동일 인자 Warm-up `Job`(replica 1) 실행(`phase: WarmingUp`) → ③ 성공 시 `Deployment`를 `replicas`로 롤아웃 → ④ Ready Pod가 생기면 카탈로그 `ConfigMap`에 `{name, task, modalities, model_impl, max_model_len, sub_block_size, mm_limits}`를 반영(`phase: Ready`). Warm-up 실패 시 기존 `Deployment`를 유지하고 `phase: Degraded`와 사유를 기록한다. 기동 프로브는 Cold Compile 시간을 견디도록 `startupProbe`(`/health`)를 사용한다.
 - **P/D 분리 (M6)**: `spec.disaggregation: { prefill: {replicas, parallelism, maxNumSeqs}, decode: {...} }`는 `RBLN-CR13` + `modelImpl: vllm`에서만 허용한다. `operator`는 Rebellions 레퍼런스 디자인(llm-d `1.0.0` EPP + Gateway API Inference Extension `InferencePool`, `--kv-events-config` sub-block 이벤트 발행, `RblnNixlConnector` pull·`kv_buffer_device: "rbln"`, dranet RoCE NIC claim)을 따라 역할별 `Deployment`와 `InferencePool`을 렌더링하며, `offload.tier != none`일 때 LMCache는 **prefill Deployment에만** `MultiConnector`(`RBLNLMCacheConnectorV1` + `RblnNixlConnector`)로 결합하고 decode는 `RblnNixlConnector` 단독으로 설정한다. `gateway`는 P/D 모델의 `InferencePool` 진입점을 논리 엔드포인트 하나로 취급해 그 안의 Pod 선택은 llm-d에 위임하며, 해당 모델의 prefill 또는 decode Pod가 모두 `CIRCUIT_OPEN`이면 풀 전체를 `CIRCUIT_OPEN`으로 본다. 풀 진입점은 모델 카탈로그 `ModelSpec.pool_endpoint`(선택 필드)로 전달된다.
+
+### 3.11 `admin` 관리 API 및 콘솔 인터페이스 (M8)
+
+- **리스너·인증**: `admin_listener`(ClusterIP 전용)에서 `/api/admin/v1/*`와 콘솔 정적 파일(`/`)을 같은 출처로 서빙한다. 모든 `/api/admin/v1/*`는 `Authorization: Bearer <admin_token>`을 요구하며, 토큰은 `Secret`(`nopsy-admin-token`, 키 `token_sha256`)의 SHA-256 해시와 상수 시간 비교한다(파일 핫 리로드). 콘솔은 토큰을 `sessionStorage`에만 보관한다. API 스키마는 `admin`이 생성하는 OpenAPI(`/api/admin/v1/openapi.json`)가 정본이고 콘솔 TypeScript 타입은 여기서 생성한다.
+- **조회 경로**:
+  - `GET /usage?from=YYYYMMDD&to=YYYYMMDD&tenant_id=&key_id=&model=&group_by=day|key|model` — `nopsy:usage:*`(§3.2) 합산. 기간은 `TTL 35d` 안(최대 35일), 초과 시 `400`.
+  - `GET /keys`, `GET /keys/{key_id}` — `VirtualKey`에서 `secret_sha256`을 뺀 필드 + `today_tokens`·`budget_used_ratio`·`inflight`(`nopsy:quota:*:inflight` `ZCARD`).
+  - `GET /endpoints` — `nopsy:health:endpoint:*` 스냅샷 목록(§3.5).
+  - `GET /models` — `NopsyModel` 목록의 `spec` 요약·`status`(`phase`·`conditions`·`placement`).
+  - `GET /virtual-models` — `nopsy-routing`의 `virtual_models.yaml`.
+  - `GET /config/gateway` — gateway 설정 파일(조회 전용, `valkey_url` 자격 증명 등 비밀 값은 `***`로 가림). `GET /placement/specs`, `GET /placement/defrag`.
+- **인메모리 시계열·이벤트 모니터링 경로** (`admin` 기동 즉시 백그라운드 수집 시작, 기본 보관 `retention_secs = 1800`[30분]):
+  - **링 버퍼 규약**: 지표는 `5s` 주기로 스크레이프해 직전 샘플과의 차이로 계산한 스냅샷을 고정 용량 링 버퍼(`VecDeque`, 기본 최대 `360`개 = 30분)에 적재하고 오래된 항목과 `now - retention_secs` 이전 항목을 버린다. 서킷 이벤트(`nopsy:events:circuit` Pub/Sub)도 기동 즉시 상시 구독해 단조 증가 `seq`를 붙여 별도 링 버퍼(최근 `30m` AND 최대 `500`건)에 보관한다. 각 스냅샷에는 `window_secs`·`scraped_at_unix_ms`·`partial`(일부 대상 실패)을 포함한다.
+  - 스크레이프 대상 발견: `nopsy-serving` 네임스페이스 Pod 라벨(`app.kubernetes.io/name` = `nopsy-gateway`·`nopsy-telemetry`·`nopsy-operator`)의 Pod IP와 각 `metrics_listen` 포트(gateway `9090`, telemetry `9400`, operator `9090`).
+  - `GET /monitoring/gateway?group_by=model|tenant_id|task&since_unix_ms=` — 버퍼 내 `scraped_at_unix_ms > since_unix_ms`(생략 시 최근 30분 전체) 시계열 배열 `series` 반환. 각 원소는 §3.8 지표에서 계산한 초당 요청, `status_class`별 비율, `nopsy_request_duration_seconds`·`nopsy_ttft_seconds`의 p50/p95(버킷 차이 보간), `cache_status` 비율, 가드레일 `action` 비율, 쿼터 거절 `reason`별 비율, 폴백 비율, `nopsy_inflight_streams`이다(레플리카 합산, 카운터 리셋 시 해당 대상의 그 구간 제외).
+  - `GET /monitoring/npu?since_unix_ms=` — telemetry 지표(`rbln_npu_*` 칩별, `nopsy_endpoint_*` 엔드포인트별) 시계열 배열 반환.
+  - `GET /monitoring/placement?since_unix_ms=` — operator `nopsy_placement_*` 시계열 배열 반환.
+  - `GET /events/circuit` — `text/event-stream`. 연결 시 이벤트 링 버퍼의 최근 30분 이력(`Last-Event-ID` 헤더 또는 `?since_seq=` 이후분)을 `id: <seq>` 프레임으로 먼저 리플레이한 뒤 실시간 Pub/Sub 이벤트를 이어서 스트리밍한다.
+- **쓰기 경로** (모든 쓰기 응답에 갱신된 대상의 `resourceVersion` 포함, 요청의 `If-Match: <resourceVersion>` 불일치 시 `409`):
+  - `POST /keys` → `201 {key, token}`(`token = nopsy_<key_id>_<secret>`, 이 응답에서만 제공). `PATCH /keys/{key_id}`(한도·`allowed_models`·`guard_policy_id`·`semantic_cache_enabled`), `POST /keys/{key_id}/rotate` → 새 `token` 1회 제공, `DELETE /keys/{key_id}`. 대상은 키 `Secret`의 `keys.yaml` 전체 재작성.
+  - `PUT /virtual-models` — `virtual_models.yaml` 전체 교체(§3.7 로드 검증 통과 시에만).
+  - `POST /models`, `PUT /models/{name}`, `DELETE /models/{name}` — `NopsyModel` CR(§3.10 검증 통과 시에만). `DELETE`와 `replicas: 0`은 본문 `{"confirm": "<name>"}` 필수.
+  - `POST /models/{name}/move` `{"cards": ["<sid>", ...]}` — `nopsy.ai/placement-move` 어노테이션을 `revision = status.placement.revision + 1`로 쓴다(채택 여부는 operator가 판정, §3.10).
+  - `PUT /placement/specs` — `nopsy-placement-specs`의 `products.yaml`(operator 사양표 파서 통과 시에만). `PUT /placement/defrag` `{"enabled", "maxMoves", "minAvailable"}` — 같은 `ConfigMap`의 `defrag.yaml`. operator는 `defrag.yaml`이 있으면 환경변수 `NOPSY_DEFRAG*`보다 우선한다.
+- **오류 형식**: `{"error": {"code": "<validation_failed|conflict|not_found|unauthorized>", "message": "...", "details": [...]}}`. 검증 실패 `details`는 소비자 검증 함수의 사유를 그대로 싣는다.
+- **변경 감사**: 쓰기마다 NDJSON 한 줄 `{timestamp, action, target_kind, target_name, result}`을 stdout으로 남긴다(시크릿·토큰·해시 미포함).
+- **RBAC (`ServiceAccount: nopsy-admin`)**: `nopsy.ai` `nopsymodels` CRUD, `nopsy-routing`·`nopsy-placement-specs` `ConfigMap`과 키 `Secret`의 `get`·`update`(이름 한정 `resourceNames`), `nopsy-admin-token` `get`, 스크레이프 대상 발견용 `pods` `list`(`nopsy-serving` 한정). 그 외 리소스 쓰기 권한은 없다(§1.10·§1.12).

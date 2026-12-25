@@ -11,6 +11,8 @@ pub use health::{
     NpuEndpointHealthSnapshot, RecoveryMachine, RoutingState, ServingRole, classify,
 };
 pub use key::VirtualKey;
-pub use model::{MmLimits, Modality, ModelSpec, Rule, RuleWhen, Target, Task, VirtualModel, VirtualModelsFile};
+pub use model::{
+    MmLimits, Modality, ModelSpec, Rule, RuleWhen, Target, Task, VirtualModel, VirtualModelsFile, validate_catalog,
+};
 pub use request::{CanonicalRequest, Protocol, RoutingInfo, detect_modalities};
 pub use traits::*;

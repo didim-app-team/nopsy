@@ -12,9 +12,9 @@ use serde::de::DeserializeOwned;
 
 use crate::controller::{Error, apply, apply_value, delete_stale_warmups, observe, patch_status, sync_catalog};
 use crate::crd::{Condition, NopsyModel, NopsyModelStatus, Phase, PlacementAttempt, PlacementChoice, PlacementStatus};
-use crate::defrag::{DefragConfig, Movable, Waiting, plan_moves};
+use crate::defrag::{DefragConfig, Movable, Waiting, parse_and_validate_defrag, plan_moves};
 use crate::inventory::{
-    Inventory, ProductSpec, SPECS_CONFIGMAP, SPECS_KEY, build_inventory, builtin_specs, merge_specs,
+    DEFRAG_KEY, Inventory, ProductSpec, SPECS_CONFIGMAP, SPECS_KEY, build_inventory, builtin_specs, merge_specs,
 };
 use crate::metrics;
 use crate::placement::{
@@ -53,18 +53,28 @@ pub fn defrag_config() -> DefragConfig {
     }
 }
 
-async fn load_inventory(client: &Client, ns: &str) -> Result<(Inventory, Vec<ProductSpec>, Vec<ResourceClaim>), Error> {
+async fn load_inventory(
+    client: &Client,
+    ns: &str,
+) -> Result<(Inventory, Vec<ProductSpec>, Vec<ResourceClaim>, Option<DefragConfig>), Error> {
     let slices: Vec<ResourceSlice> = list_all(client).await?;
     let claims: Vec<ResourceClaim> = list_all(client).await?;
     let cms: Api<ConfigMap> = Api::namespaced(client.clone(), ns);
-    let over = cms
-        .get_opt(SPECS_CONFIGMAP)
-        .await?
-        .and_then(|c| c.data)
-        .and_then(|d| d.get(SPECS_KEY).cloned());
+    let cm_data = cms.get_opt(SPECS_CONFIGMAP).await?.and_then(|c| c.data);
+    let over = cm_data.as_ref().and_then(|d| d.get(SPECS_KEY).cloned());
+    let cm_defrag = cm_data
+        .as_ref()
+        .and_then(|d| d.get(DEFRAG_KEY))
+        .and_then(|y| match parse_and_validate_defrag(y) {
+            Ok(cfg) => Some(cfg),
+            Err(errs) => {
+                tracing::warn!(errors = ?errs, "invalid defrag.yaml in ConfigMap; falling back to env");
+                None
+            }
+        });
     let specs = merge_specs(builtin_specs(), over.as_deref());
     let inv = build_inventory(&slices, &claims, &specs);
-    Ok((inv, specs, claims))
+    Ok((inv, specs, claims, cm_defrag))
 }
 
 /// Warm-up Job Pod의 종료 메시지에서 TTFT·ITL 측정값을 읽는다.
@@ -137,7 +147,11 @@ fn status_with(nm: &NopsyModel, phase: Phase, msg: Option<String>, pl: Placement
     }
 }
 
-pub(crate) async fn reconcile_auto(nm: &NopsyModel, client: &Client, defrag: &DefragConfig) -> Result<Duration, Error> {
+pub(crate) async fn reconcile_auto(
+    nm: &NopsyModel,
+    client: &Client,
+    defrag_override: Option<&DefragConfig>,
+) -> Result<Duration, Error> {
     let ns = nm.namespace().ok_or(Error::NoNamespace)?;
     let name = nm.name_any();
     let spec = &nm.spec;
@@ -161,7 +175,8 @@ pub(crate) async fn reconcile_auto(nm: &NopsyModel, client: &Client, defrag: &De
     }
 
     // ---- 재고·결정 ----
-    let (inv, specs, claims) = load_inventory(client, &ns).await?;
+    let (inv, specs, claims, cm_defrag) = load_inventory(client, &ns).await?;
+    let effective_defrag = defrag_override.cloned().or(cm_defrag).unwrap_or_else(defrag_config);
     m.observe_inventory(&inv);
     for w in &inv.warnings {
         tracing::warn!(warning = %w, "inventory");
@@ -256,7 +271,7 @@ pub(crate) async fn reconcile_auto(nm: &NopsyModel, client: &Client, defrag: &De
         let msg = pl.message.clone();
         m.observe_model(&ns, &name, &pl, 0);
         if phase == Phase::Pending {
-            try_defrag(client, nm, &inv, &specs, &ns, defrag).await?;
+            try_defrag(client, nm, &inv, &specs, &ns, &effective_defrag).await?;
         }
         let st = status_with(nm, phase, msg, pl);
         patch_status(client, &ns, &name, &st).await?;
