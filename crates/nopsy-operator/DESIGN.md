@@ -12,6 +12,7 @@
 | `render` | 순수 함수 렌더러: `ResourceClaimTemplate`·PVC·Warm-up `Job`·`Deployment`·`Service`·카탈로그 항목. K8s 호출 없음 |
 | `hash` | `observedSpecHash = SHA256(image ‖ source ‖ npu ‖ engine ‖ task)` |
 | `controller` (M5.2) | 조정 루프: PVC → Warm-up → Deployment → 카탈로그 `ConfigMap` → status |
+| `inventory`·`planner`·`placement`·`verify`·`defrag`·`metrics`·`auto` (M7) | 자동 배치: 재고 → 플래너 → 선택 → 검증·성적표 → 재배치. 아래 "자동 배치 (M7)" |
 
 ## 서빙 인자 매핑 (`vllm-rbln 0.12.1` 문서 기준)
 
@@ -34,7 +35,7 @@
 
 ## 리소스 이름·라벨
 
-`<cr>` = CR 이름. `ResourceClaimTemplate` `<cr>-npu`, PVC `<cr>-compile-cache`, `Deployment`·`Service` `<cr>`, Warm-up `Job` `<cr>-warmup-<hash8>`(spec가 바뀌면 새 `Job`). 모든 리소스에 `app.kubernetes.io/managed-by=nopsy-operator`, `nopsy.ai/model=<servedModelName>`, Pod에는 `nopsy.ai/role=agg`. Warm-up `Job` Pod에는 `nopsy.ai/model`을 붙이지 않는다(telemetry·`Service`가 워밍업 Pod를 서빙 엔드포인트로 오인하지 않도록 `nopsy.ai/role=warmup`).
+`<cr>` = CR 이름. `ResourceClaimTemplate` `<cr>-npu`(자동 배치는 `<cr>-npu-<pin8>`), PVC `<cr>-compile-cache`, `Deployment`·`Service` `<cr>`, Warm-up `Job` `<cr>-warmup-<hash8>`(spec가 바뀌면 새 `Job`). 모든 리소스에 `app.kubernetes.io/managed-by=nopsy-operator`, `nopsy.ai/model=<servedModelName>`, Pod에는 `nopsy.ai/role=agg`. Warm-up `Job` Pod에는 `nopsy.ai/model`을 붙이지 않는다(telemetry·`Service`가 워밍업 Pod를 서빙 엔드포인트로 오인하지 않도록 `nopsy.ai/role=warmup`).
 
 ## 조정 루프 (M5.2)
 
@@ -64,27 +65,33 @@
 
 ## 자동 배치 (M7)
 
-`spec.placement.mode: auto`일 때만 동작한다(생략·`manual`은 기존 경로 그대로, 골든 불변).
+`spec.placement.mode: auto`일 때만 동작한다(생략·`manual`은 기존 경로 그대로, 골든 불변). 입력 예: `deploy/k8s/base/samples/auto/exaone-32b-auto.yaml`.
 
 | 모듈 | 책임 |
 |------|------|
-| `inventory` | 순수 함수. `ResourceSlice` 목록 + 제품 사양표 → 노드 → 카드 → 장치 재고. 카드는 `npu.rebellions.ai/sid`, 메모리는 `capacity["npu.rebellions.ai"].memory`(없으면 사양표). 할당 중인 장치는 `ResourceClaim.status.allocation`(`pool`=노드, `device`)으로 표시하고, 생성 claim의 라벨 `nopsy.ai/placement-instance=<ns>.<cr>`로 소유 모델을 안다. 사양표에 없는 제품·드라이버는 제외하고 경고 |
-| `planner` | 순수 함수. `(제품, 모델 프로파일, 목표, 재고, 자기 인스턴스)` → 후보(순위). 그룹 크기는 2의 거듭제곱(ATOM RSD 1..32, CR13 `vllm` TP, CR13 `transformers` 1). 사양표 `allowCardSplit: false`(CA25 기본)면 카드당 장치 수의 배수만. 메모리 `가중치 + KV(maxModelLen × minConcurrentSeqs) ≤ 장치 메모리 × 그룹 × 0.9`. 카드 안 그룹은 best-fit(일부 쓰인 카드 먼저), 카드를 넘는 그룹은 같은 노드의 빈 카드만. 순위: `throughput` = replica 많은 순 → 작은 그룹 → 남는 빈 카드 많은 순, `latency` = 카드 안 그룹 우선 → 큰 그룹 → replica → 빈 카드 |
-| `placement` | 순수 함수. 후보 → 유효 spec(`devicesPerReplica`·`replicas`·CR13 `tensor`)과 렌더 힌트(`Placed`: 카드 고정 CEL `sid in [...]`, 같은 카드 `matchAttribute`, 노드 `nodeAffinity`, 리비전 어노테이션, claim 라벨). Warm-up 실패 시 다음 후보(상한 3), 소진 시 `Degraded` |
-| `verify` | 순수 함수. ① 할당 검증(실제 claim 장치가 계획 카드·노드·그룹 크기와 일치), ② 성적표(vLLM `/metrics`의 KV 사용률·선점·실행 중 시퀀스·TTFT/ITL p95 + Warm-up 측정 → `Pass`/`Warn`/`Unknown`과 근거). 사용률 100%·KV 포화는 정상으로 보지 않는다 |
-| `defrag` | 순수 함수. 대기 중인 `auto` 모델이 후보 없음일 때, 같은 노드의 이동 가능 모델 그룹을 다른 카드로 옮겨 카드를 비우는 최소 이동 계획. 안전장치: 비활성 스위치, 이동 수 상한, 이동 중 모델 1개, 이득(대기 모델이 배치 가능) 없으면 계획 없음 |
-| `metrics` | operator `/metrics`(`NOPSY_OPERATOR_METRICS_ADDR`, 기본 `0.0.0.0:9090`): `nopsy_placement_*` 게이지 |
+| `inventory` | 순수 함수. `ResourceSlice`·`ResourceClaim` + 제품 사양표 → 노드 × 제품 → 카드(`sid`) → 장치. 메모리는 슬라이스 `capacity`가 우선, 없으면 사양표. `sid`가 없는 카드당 4칩 제품은 "카드 정렬 불가"로 제외하고 경고(카드당 1칩 제품은 장치 하나가 카드 하나). 사양표에 없는 제품은 제외·경고. 할당된 장치는 claim 라벨 `nopsy.ai/placement-instance=<ns>.<cr>`로 소유자를 알고 라벨이 없으면 `external:<ns>/<claim>`. 사양표 덮어쓰기: ConfigMap `nopsy-placement-specs`의 `products.yaml`(파싱 실패 시 내장값 유지) |
+| `planner` | 순수 함수. 그룹 크기 `{1,2,4,8,16,32}` 중 ① 제품 규칙(`allowCardSplit: false`면 카드당 장치 수 이상, 카드 안은 약수·카드 밖은 배수), ② dtype 지원, ③ 메모리 `가중치 + KV ≤ 장치 메모리 × 그룹 × 0.9`, ④ 재고(카드 안 그룹은 best-fit — 이미 쓰는 카드부터, 카드 밖 그룹은 같은 노드의 완전히 빈 카드만)를 통과한 후보를 순위화한다. `throughput`: 카드 경계 → replica 많은 순 → 작은 그룹, `latency`: 카드 경계 → 큰 그룹 → replica. 탈락 사유(`Rejection`)는 모두 보존한다. `min_fit_group`은 재고와 무관한 최소 적합 크기(재배치 목표 산정) |
+| `placement` | 순수 함수. `decide`: 지문(`spec_key`)이 같으면 선택 유지, Warm-up 실패 시 그 크기를 `failedSizes`에 넣고 다음 후보(최대 `MAX_ATTEMPTS`=3), 성공 시 측정값을 `attempts`에 한 번 기록. `effective_spec`(그룹 크기·replicas·CR13 `vllm` tensor 덮어쓰기, 해시·렌더 기준), `validate_auto`, `pin_hash`(claim 템플릿 이름 접미), `accept_move`(재배치 요청 검증·채택) |
+| `render::render_with` | `Placed{choice, moving}`을 받아 claim(`sid in [...]` CEL, 카드 안 그룹이면 `matchAttribute sid`, 인스턴스 라벨), Pod `nodeAffinity`(`kubernetes.io/hostname`), Warm-up 측정 스크립트(`task: chat`일 때만)를 추가한다. 이동 중이면 `maxSurge 1`(`maxUnavailable`은 replica ≥ 2일 때 1, 아니면 0), 평시는 기존 `0/1`. 핀만 바뀌면 해시가 같아 Warm-up Job 이름이 같다 |
+| `verify` | 순수 함수. `verify_allocation`(실제 claim 장치의 노드·카드·개수·카드 분할 vs 계획), `parse_vllm_metrics`(KV 사용률·선점·실행/대기·TTFT/ITL 히스토그램 p95, 신·구 지표 이름 모두), `build_report`(`Pass`/`Warn`/`Unknown`: KV ≥ 90%, 선점, SLO 초과, Warm-up 대비 ITL 2배 이상) |
+| `defrag` | 순수 함수. `plan_moves`: 대기 모델이 필요한 빈 카드 수가 부족한 노드에서, 이동 가능한 `auto` 인스턴스(카드 내 그룹·이동 중 아님·소유 불명 장치 없음)가 쓰는 카드를 비워 다른 카드(일부 쓰는 카드 우선)로 옮기는 최소 이동. 안전장치: 스위치(`enabled`), `max_moves`, 인스턴스당 1회, 겹치는 이동은 `min_available`(replica−1 ≥ 값) 유지, 목적지 여유 필요, 이득 없으면 계획 없음. `fragmentation`: 빈 장치·갇힌 장치·빈 카드 |
+| `metrics` | `nopsy_placement_*` 게이지(`group_size`·`replicas`·`spans_cards`·`moving`·`failed_group_sizes`·`kv_cache_usage_percent`·`ttft_p95_ms`·`itl_p95_ms`·`preemptions`·`verdict`·`allocation_mismatch`·`defrag_moves_planned`·`free_devices`·`stranded_devices`·`whole_free_cards`). `main run`이 `NOPSY_OPERATOR_METRICS_ADDR`(기본 `0.0.0.0:9090`)에서 `/metrics`를 노출 |
+| `auto` | 위 순수 모듈을 엮는 I/O 경로(`controller::reconcile_once`가 `auto`면 위임) |
 
-- 조정 흐름: `status.placement.specKey`(spec 지문)가 같고 후보가 있으면 재계획하지 않는다(흔들림 방지). 다르면 재고를 다시 읽어 계획한다. 후보가 없으면 `Pending` + 사유, 재고 변화를 기다리며 30s 후 재조정하고 `defrag`를 시도한다.
-- `auto` Deployment는 `maxSurge 1, maxUnavailable 0`(새 Pod Ready 후 옛 Pod 제거, make-before-break). 카드 고정은 spec 해시에 넣지 않으므로 재배치는 Warm-up 없이 롤아웃만 일으킨다(컴파일 캐시 키에 장치 번호가 없다는 공식 문서 근거).
-- 재배치 요청은 대상 CR의 어노테이션 `nopsy.ai/placement-move`(`{"revision":n,"cards":[...],"nodes":[...]}`)로 전달해 status 경쟁을 피한다. 대상 CR은 리비전이 커지면 핀을 채택하고 롤아웃이 끝나면 `moving`을 해제한다.
-- Warm-up 측정: `task: chat`이면 Warm-up 스크립트가 서버 기동 후 짧은 스트리밍 요청 1회로 TTFB·전체 시간을 재서 종료 메시지(`/dev/termination-log`)에 `ttft_ms=… itl_ms=…`로 남긴다. operator는 Job Pod의 종료 메시지를 읽는다.
+- 조정 흐름(`auto`): 검증 → 재고 읽기(DRA가 없으면 404 = 빈 재고) → `decide` → 재배치 어노테이션 → 선택으로 렌더·관측 → 현재 선택의 Warm-up 실패면 `decide`로 다음 후보를 고르고 다시 렌더(한 조정 안에서 최대 `MAX_ATTEMPTS`회) → 적용·`status` → 할당 검증·성적표 → 지표. 후보가 없으면 `Pending`(재고 변화를 30s 간격으로 재확인하고 `defrag` 계획), 시도 소진이면 `Degraded`(기존 Deployment 유지).
+- 재배치: `moving`은 새 템플릿 기준 전 replica가 Ready가 될 때까지 유지한다(Deployment `observedGeneration`이 최신이 아니면 Ready 0으로 본다). 이동이 끝나고 Ready가 된 뒤에만 쓰지 않는 claim 템플릿·이전 해시 Warm-up Job을 지운다. 어노테이션 값이 이미 적용된 리비전이면 무시한다.
+- 조각모음은 같은 네임스페이스의 `auto` 모델만 대상으로 하며, 계획은 항상 지표(`defrag_moves_planned`)로 보고하되 어노테이션 쓰기는 `NOPSY_DEFRAG=on`일 때만 한다(`NOPSY_DEFRAG_MAX_MOVES` 기본 1, `NOPSY_DEFRAG_MIN_AVAILABLE` 기본 1).
+- Warm-up 측정: `task: chat`이면 Warm-up 스크립트가 `/health` 성공 후 `/v1/completions` 2회(1토큰·65토큰)로 TTFT와 ITL(= (T65−T1)/64)을 재서 `/dev/termination-log`에 `ttft_ms=… itl_ms=…`로 쓴다(측정 실패는 Warm-up 실패가 아니다). operator는 Job Pod 종료 메시지를 읽는다. 이미지에 `curl`·`awk`가 필요하다.
 
 ## 가정·한계
 
 - Warm-up `Job`은 서빙과 같은 이미지·인자로 서버를 띄워 `/health`가 응답하면(= 컴파일·warm-up 완료) 서버를 종료하고 성공 종료한다.
 - `audio_transcription`은 `vllm-rbln[audio]` 이미지를 요구하지만 operator는 이미지 내용을 검사하지 않는다(샘플은 `audio` 태그 이미지를 사용).
 - `rds` 티어의 `/dev/rblnfs*`는 RCNS가 Pod에 제공한다고 가정하고 `initContainer`는 존재만 확인한다.
+
+- 자동 배치는 `disaggregation`과 함께 쓸 수 없고(검증이 거절), CR13 `vllm`의 `pipeline/data` 병렬화는 플래너가 정하지 않는다(`tensor = 그룹 크기`만).
+- 평시 롤아웃은 `maxSurge 0`이므로 spec 변경 Warm-up 중에도 기존 Pod가 카드를 쥔다(재계획 때 자기 장치는 빈 것으로 본다). 새 카드로의 무중단 이동은 재배치 경로(`maxSurge 1`)만 보장한다.
+- `status.placement.report`는 phase가 `Ready`이고 이동 중이 아닐 때만 갱신하며 operator → Pod 접근은 API 서버 `pods/proxy`를 쓴다(vLLM 포트는 Pod 템플릿의 첫 컨테이너 포트).
 
 ## Commands
 
@@ -94,7 +101,9 @@ UPDATE_GOLDEN=1 cargo test -p nopsy-operator --test render golden   # 골든 갱
 UPDATE_CRD=1 cargo test -p nopsy-operator --test crd                # CRD 매니페스트 갱신
 cargo run -p nopsy-operator -- crdgen             # CRD YAML 출력
 cargo run -p nopsy-operator -- run                # 컨트롤러 실행(현재 kubeconfig/in-cluster)
-# 실제 API 서버 통합 테스트(kind, DRA·NPU 없음 → Warm-up Pod는 Pending):
+# 자동 배치 환경변수: NOPSY_OPERATOR_METRICS_ADDR(기본 0.0.0.0:9090), NOPSY_DEFRAG=on|off(기본 off),
+#   NOPSY_DEFRAG_MAX_MOVES(기본 1), NOPSY_DEFRAG_MIN_AVAILABLE(기본 1)
+# 실제 API 서버 통합 테스트(kind, DRA·NPU 없음 → Warm-up Pod는 Pending; ResourceSlice는 테스트가 직접 만든다):
 kind create cluster --name nopsy-test --image kindest/node:v1.34.0
 NOPSY_TEST_KUBE_CONTEXT=kind-nopsy-test cargo test -p nopsy-operator --test kind -- --include-ignored
 ```

@@ -20,7 +20,7 @@
 | **M4** | 3계층 캐시 (`moka` L1 + `Valkey` L2 Exact[Chat·Embed] + 싱글턴 `VectorStore` L3) | `nopsy-gateway` 캐시 모듈 | 완료 |
 | **M5** | `NopsyModel` CRD + `operator`(DRA claim·서빙 인자 매핑·Warm-up → 롤아웃·카탈로그 생성) + K8s 배포·E2E 검증 | `nopsy-operator`, `deploy/`, `deploy/SETUP.md`, K8s CI 확장 | 완료 |
 | **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 완료 (실 RoCE 1P1D 스모크 제외) |
-| **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | 계획 (초안) — 7.1~7.3 배치, 7.4 검증·성적표, 7.5 조각화 방지·재배치 |
+| **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | **완료** — 7.1~7.3 배치, 7.4 검증·성적표, 7.5 조각화 방지·재배치(실장비·실 DRA 스모크는 보류) |
 
 ---
 
@@ -72,7 +72,7 @@
 - **Step 6.2**: `gateway`가 P/D 모델의 `InferencePool` 진입점을 논리 엔드포인트로 라우팅하고, `telemetry`의 `serving_role`별 상태로 풀 단위 서킷 판정을 수행한다.
   - **Verify**: prefill 또는 decode Pod 전체 `CIRCUIT_OPEN` 주입 시 풀 `CIRCUIT_OPEN` 및 `tier` 폴백, 일부만 장애 시 풀 유지 시나리오 테스트 통과. 실제 RoCE 구성 Rebel100 2노드 1P1D 스모크(수동).
 
-### M7. 하드웨어 재고 기반 자동 배치 플래너 (초안)
+### M7. 하드웨어 재고 기반 자동 배치 플래너 (완료)
 목표: 사람이 `devicesPerReplica`·병렬화·`replicas`를 직접 고르는 대신, `operator`가 클러스터의 실제 가속기 구성(노드 수, 노드별 카드 종류·장수, 카드당 칩 수·메모리)과 모델 크기·목표로 배치를 고른다. 수동 지정(현재 방식)은 그대로 유지한다(ARCHITECTURE.md §1.11, §3.10).
 - **Step 7.1 재고(Inventory) 수집**: DRA `ResourceSlice`(`resource.k8s.io/v1`)를 읽어 노드 → 카드 → 장치(칩) 트리를 만든다. 슬라이스에 없는 정보(카드당 장치 수, 장치당 메모리, 지원 dtype, 카드 내 묶음 규칙)는 **내장 제품 사양표**(관리자 `ConfigMap`으로 덮어쓰기 가능)로 보완한다. 재고 모델은 벤더 중립(`vendor`, `product`, `deviceClass`)으로 두되, 이번 마일스톤에서 배치를 만드는 대상은 Rebellions 제품뿐이다(GPU는 계약 §1.1 변경 후).
   - **Verify**: ATOM-Max 2노드 × 카드 4장 × 칩 4개, CR13 혼합 노드, 사양표에 없는 제품(→ 배치 대상 제외 + 경고) `ResourceSlice` 픽스처 테이블 테스트. 카드 식별 속성이 없는 슬라이스에서는 카드 경계를 추정하지 않고 "카드 정렬 불가"로 표시.
@@ -85,6 +85,12 @@
 - **Step 7.5 조각화 방지·무중단 재배치**: ① 예방: 플래너가 이미 일부 쓰이는 카드를 먼저 채우고(best-fit) 큰 그룹(4칩)이 들어갈 빈 카드를 남기는 후보에 가점한다. ② 조각모음: 큰 모델이 후보 없음으로 대기 중이고 이동으로 해소될 수 있을 때만, **새 위치에 먼저 띄워 Ready가 된 뒤 옛 Pod를 비우는(make-before-break)** 방식으로 이동 계획을 만든다(대상 CR의 `spec.placement` 변경 → 기존 Warm-up·롤아웃 경로 재사용, 컴파일 캐시 PVC 재사용). 게이트웨이는 헬스 기반 라우팅으로 이동 중에도 살아 있는 Pod로 보낸다. ③ 안전장치: 동시 이동 수 상한, 모델별 최소 가용 replica 보장, 이동용 여유 장치가 없으면 이동하지 않음, 이동 이득(배치 가능해지는 대기 모델)이 없으면 실행하지 않음, 관리자 비활성 스위치.
   - **Verify**: 1칩 모델이 카드 4장에 흩어진 재고 + 4칩 모델 대기 픽스처 → 이동 계획 생성(이동 수 최소, 최소 가용 replica 유지), 이득 없음·여유 없음·상한 초과 시 계획 없음, 예방 규칙으로 같은 요청 순서에서 흩어짐이 줄어드는지 비교 테스트, Mock API 서버로 새 위치 Ready 전에는 옛 Pod 유지.
 - **하드웨어 사실(조사 결과)**: §3 항목 11.
+- **구현 결과·계획 대비 차이 (2026-12)**:
+  - 7.3: `auto`는 `npu.product`·`placement.profile` 필수, `disaggregation`·`engine.parallelism`과 함께 쓸 수 없다. Warm-up 실패 후속 후보는 최대 3회. `RBLN-CR13`+`transformers`는 1칩만, `vllm`은 `tensor = 그룹 크기`만 정한다. 평시 롤아웃은 기존 `maxSurge 0` 그대로(스펙 변경 Warm-up 중에도 기존 Pod가 카드를 쥐므로 재계획은 자기 장치를 빈 것으로 본다).
+  - 7.4: 판정은 KV 사용률 ≥ 90%·선점·SLO 초과·Warm-up 대비 ITL 2배 열화이며 `tok/s/W`와 telemetry 칩별 사용률·메모리 연동은 하지 않았다(RSMD 전력 연동 후속, §3 항목 6). 인터커넥트 영향은 Warm-up TTFT·ITL 측정으로만 본다. 측정 스크립트는 이미지에 `curl`·`awk`가 있다고 가정한다.
+  - 7.5: 예방(best-fit)은 플래너, 이동은 대상 CR 어노테이션 요청(`nopsy.ai/placement-move`). 카드 안 그룹만 이동하며 같은 네임스페이스의 `auto` 모델만 대상이다. 대기 모델이 생기면 이동 계획을 지표로 보고하고, 실제 요청은 `NOPSY_DEFRAG=on` 옵트인(기본 꺼짐).
+  - 검증 범위: 재고·플래너·판정은 픽스처 테이블 테스트, 조정 루프는 가짜 API 서버, 생성한 DRA claim(CEL `sid in [...]`)은 kind 실 API 서버 admission으로 확인한다. 실제 NPU·`npu.rebellions.ai` 드라이버가 게시하는 `ResourceSlice`·할당·vLLM 지표 수집·Warm-up 측정은 실장비에서 아직 확인하지 못했다.
+
 
 ---
 

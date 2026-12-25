@@ -453,3 +453,282 @@ fn pd_replica_change_keeps_spec_hash_but_spec_change_does_not() {
         h(&y.replace("num_speculative_tokens\":3", "num_speculative_tokens\":2"))
     );
 }
+
+// ---------------------------------------------------------------- M7 자동 배치
+
+mod auto {
+    use nopsy_operator::crd::{NopsyModel, PlacementChoice};
+    use nopsy_operator::placement::pin_hash;
+    use nopsy_operator::render::{Placed, render, render_with};
+
+    const AUTO: &str = r#"
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata: { name: exaone, namespace: serving, uid: uid-1 }
+spec:
+  servedModelName: exaone-32b
+  source: { hfId: LGAI/EXAONE-3.5-32B-Instruct, revision: abc123 }
+  task: chat
+  image: repo/rbln-serve:0.12.1
+  npu: { product: RBLN-CA25, devicesPerReplica: 1 }
+  replicas: 4
+  engine: { modelImpl: transformers, maxModelLen: 8192, blockSize: 4096, maxNumBatchedTokens: 128, maxNumSeqs: 4 }
+  compileCache: { size: 100Gi }
+  placement:
+    mode: auto
+    profile: { paramsB: 32, weightDtype: int8, kvBytesPerToken: 262144, minConcurrentSeqs: 4 }
+"#;
+
+    fn nm(y: &str) -> NopsyModel {
+        serde_yaml::from_str(y).unwrap()
+    }
+
+    fn choice(g: u32, spans: bool, cards: &[&str]) -> PlacementChoice {
+        PlacementChoice {
+            product: "RBLN-CA25".into(),
+            group_size: g,
+            replicas: 2,
+            spans_cards: spans,
+            cards: cards.iter().map(|s| s.to_string()).collect(),
+            nodes: vec!["n1".into(), "n2".into()],
+            rationale: String::new(),
+        }
+    }
+
+    #[test]
+    fn auto_sample_parses_and_renders_once_placed() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/k8s/base/samples/auto/exaone-32b-auto.yaml");
+        let n: NopsyModel = serde_yaml::from_str(&std::fs::read_to_string(p).unwrap()).unwrap();
+        assert!(n.spec.is_auto());
+        assert!(nopsy_operator::placement::validate_auto(&n.spec).is_empty());
+        let c = choice(4, false, &["n1-card0"]);
+        render_with(
+            &n,
+            Some(&Placed {
+                choice: &c,
+                moving: false,
+            }),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn auto_without_placement_renders_nothing_and_invalid_profile_is_reported() {
+        let e = render(&nm(AUTO)).unwrap_err().join(";");
+        assert!(e.contains("no placement decided"), "{e}");
+        let bad = AUTO.replace("paramsB: 32", "paramsB: 0");
+        let c = choice(4, false, &["a"]);
+        let e = render_with(
+            &nm(&bad),
+            Some(&Placed {
+                choice: &c,
+                moving: false,
+            }),
+        )
+        .unwrap_err();
+        assert!(e.iter().any(|m| m.contains("paramsB")), "{e:?}");
+    }
+
+    #[test]
+    fn in_card_group_pins_cards_nodes_and_requires_same_card() {
+        let c = choice(4, false, &["n1-card0", "n2-card1"]);
+        let r = render_with(
+            &nm(AUTO),
+            Some(&Placed {
+                choice: &c,
+                moving: false,
+            }),
+        )
+        .unwrap();
+        let u = &r.units[0];
+        // effective spec: 4칩 × 2 replica
+        assert_eq!(u.deployment.spec.as_ref().unwrap().replicas, Some(2));
+        let claim = u.claim.spec.spec.devices.as_ref().unwrap();
+        let req = claim.requests.as_ref().unwrap()[0].exactly.as_ref().unwrap();
+        assert_eq!(req.count, Some(4));
+        let cel = &req.selectors.as_ref().unwrap()[0].cel.as_ref().unwrap().expression;
+        assert!(cel.contains("productName == \"RBLN-CA25\""), "{cel}");
+        assert!(cel.contains("sid in [\"n1-card0\", \"n2-card1\"]"), "{cel}");
+        let cons = claim.constraints.as_ref().unwrap();
+        assert!(
+            cons.iter()
+                .any(|c| c.match_attribute.as_deref() == Some("npu.rebellions.ai/sid"))
+        );
+        // 이름: 핀 해시 접미 + 인스턴스 라벨.
+        let name = u.claim.metadata.name.clone().unwrap();
+        assert_eq!(name, format!("exaone-npu-{}", pin_hash(&c)));
+        let labels = u.claim.spec.metadata.as_ref().unwrap().labels.as_ref().unwrap();
+        assert_eq!(labels["nopsy.ai/placement-instance"], "serving.exaone");
+        // Pod: 같은 claim 템플릿 이름 + 노드 어피니티(서빙·Warm-up 모두).
+        for pod in [
+            u.deployment.spec.as_ref().unwrap().template.spec.as_ref().unwrap(),
+            u.warmup.spec.as_ref().unwrap().template.spec.as_ref().unwrap(),
+        ] {
+            assert_eq!(
+                pod.resource_claims.as_ref().unwrap()[0]
+                    .resource_claim_template_name
+                    .as_deref(),
+                Some(name.as_str())
+            );
+            let term = &pod
+                .affinity
+                .as_ref()
+                .unwrap()
+                .node_affinity
+                .as_ref()
+                .unwrap()
+                .required_during_scheduling_ignored_during_execution
+                .as_ref()
+                .unwrap()
+                .node_selector_terms[0];
+            let m = &term.match_expressions.as_ref().unwrap()[0];
+            assert_eq!(
+                (m.key.as_str(), m.values.clone().unwrap()),
+                ("kubernetes.io/hostname", vec!["n1".to_string(), "n2".to_string()])
+            );
+        }
+    }
+
+    #[test]
+    fn card_spanning_group_has_no_same_card_constraint() {
+        let c = choice(8, true, &["n1-card0", "n1-card1"]);
+        let r = render_with(
+            &nm(AUTO),
+            Some(&Placed {
+                choice: &c,
+                moving: false,
+            }),
+        )
+        .unwrap();
+        let claim = r.units[0].claim.spec.spec.devices.as_ref().unwrap();
+        assert!(claim.constraints.is_none());
+        let req = claim.requests.as_ref().unwrap()[0].exactly.as_ref().unwrap();
+        assert_eq!(req.count, Some(8));
+    }
+
+    #[test]
+    fn hash_follows_effective_spec_and_pin_changes_keep_hash() {
+        let a = render_with(
+            &nm(AUTO),
+            Some(&Placed {
+                choice: &choice(4, false, &["x"]),
+                moving: false,
+            }),
+        )
+        .unwrap();
+        let b = render_with(
+            &nm(AUTO),
+            Some(&Placed {
+                choice: &choice(8, true, &["x", "y"]),
+                moving: false,
+            }),
+        )
+        .unwrap();
+        assert_ne!(a.spec_hash, b.spec_hash, "그룹 크기가 바뀌면 재컴파일(Warm-up)");
+        // 같은 그룹 크기에서 카드만 바뀌는 재배치: 해시 동일(컴파일 캐시 재사용), claim 템플릿 이름만 변경.
+        let c = render_with(
+            &nm(AUTO),
+            Some(&Placed {
+                choice: &choice(4, false, &["z"]),
+                moving: false,
+            }),
+        )
+        .unwrap();
+        assert_eq!(a.spec_hash, c.spec_hash);
+        assert_ne!(a.units[0].claim.metadata.name, c.units[0].claim.metadata.name);
+        assert_eq!(a.units[0].warmup.metadata.name, c.units[0].warmup.metadata.name);
+    }
+
+    #[test]
+    fn moving_rollout_surges_first() {
+        let c = choice(4, false, &["x"]);
+        let strat = |moving: bool, replicas: u32| {
+            let mut c = c.clone();
+            c.replicas = replicas;
+            let r = render_with(&nm(AUTO), Some(&Placed { choice: &c, moving })).unwrap();
+            let ru = r.units[0]
+                .deployment
+                .spec
+                .as_ref()
+                .unwrap()
+                .strategy
+                .as_ref()
+                .unwrap()
+                .rolling_update
+                .clone()
+                .unwrap();
+            (ru.max_surge.unwrap(), ru.max_unavailable.unwrap())
+        };
+        use k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int;
+        assert_eq!(strat(false, 2), (Int(0), Int(1)));
+        assert_eq!(strat(true, 1), (Int(1), Int(0)));
+        assert_eq!(strat(true, 2), (Int(1), Int(1)));
+    }
+
+    #[test]
+    fn warmup_measures_ttft_and_itl_for_chat_auto_only() {
+        let c = choice(4, false, &["x"]);
+        let r = render_with(
+            &nm(AUTO),
+            Some(&Placed {
+                choice: &c,
+                moving: false,
+            }),
+        )
+        .unwrap();
+        let script = &r.units[0]
+            .warmup
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap()
+            .containers[0]
+            .command
+            .as_ref()
+            .unwrap()[2];
+        assert!(
+            script.contains("/dev/termination-log") && script.contains("max_tokens") && script.contains("exaone-32b"),
+            "{script}"
+        );
+        // 측정은 서버를 내리기 전에 하고 실패해도 Warm-up은 성공한다.
+        assert!(script.find("termination-log").unwrap() < script.find("kill $pid").unwrap());
+        assert!(script.contains("|| true"));
+        // 셸 문법 검사(실행하지 않음).
+        let ok = std::process::Command::new("sh")
+            .arg("-n")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(ok.success(), "{script}");
+        let embed = AUTO.replace("task: chat", "task: embedding");
+        let mut n = nm(&embed);
+        n.spec.modalities = vec![nopsy_operator::crd::ModalityKind::Text];
+        let r = render_with(
+            &n,
+            Some(&Placed {
+                choice: &c,
+                moving: false,
+            }),
+        )
+        .unwrap();
+        let s = &r.units[0]
+            .warmup
+            .spec
+            .as_ref()
+            .unwrap()
+            .template
+            .spec
+            .as_ref()
+            .unwrap()
+            .containers[0]
+            .command
+            .as_ref()
+            .unwrap()[2];
+        assert!(!s.contains("termination-log"));
+    }
+}

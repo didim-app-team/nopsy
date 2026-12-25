@@ -20,8 +20,12 @@ spec:
           image: nopsy-operator:latest
           imagePullPolicy: IfNotPresent
           args: [run]
+          ports:
+            - {name: metrics, containerPort: 9090}
           env:
             - {name: RUST_LOG, value: info}
+            # 자동 배치 조각모음(재배치 요청) 스위치. 기본 꺼짐: 이동 계획은 지표로만 보고한다.
+            - {name: NOPSY_DEFRAG, value: "off"}
           resources:
             requests: {cpu: 50m, memory: 64Mi}
             limits: {memory: 256Mi}

@@ -352,6 +352,74 @@ spec:
                 - devicesPerReplica
                 - product
                 type: object
+              placement:
+                description: '자동 배치 설정(M7). `mode: auto`이면 `npu.devicesPerReplica`·`engine.parallelism`·`replicas`는 플래너가 정한다.'
+                nullable: true
+                properties:
+                  maxReplicas:
+                    description: replica 상한(생략 시 `spec.replicas`).
+                    format: uint32
+                    minimum: 0.0
+                    nullable: true
+                    type: integer
+                  mode:
+                    default: manual
+                    enum:
+                    - manual
+                    - auto
+                    type: string
+                  objective:
+                    default: throughput
+                    enum:
+                    - throughput
+                    - latency
+                    type: string
+                  profile:
+                    description: '`mode: auto`이면 필수.'
+                    nullable: true
+                    properties:
+                      kvBytesPerToken:
+                        description: 토큰당 KV 캐시 바이트(레이어 × 2 × KV 헤드 × 헤드 차원 × dtype 바이트).
+                        format: uint64
+                        minimum: 0.0
+                        type: integer
+                      minConcurrentSeqs:
+                        default: 1
+                        description: 동시에 `maxModelLen`까지 차 있다고 가정할 최소 시퀀스 수.
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                      paramsB:
+                        description: 파라미터 수(십억 단위).
+                        format: double
+                        type: number
+                      weightDtype:
+                        default: fp16
+                        enum:
+                        - fp16
+                        - bf16
+                        - int8
+                        - fp8
+                        type: string
+                    required:
+                    - kvBytesPerToken
+                    - paramsB
+                    type: object
+                  slo:
+                    nullable: true
+                    properties:
+                      itlP95Ms:
+                        format: uint32
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                      ttftP95Ms:
+                        format: uint32
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                    type: object
+                type: object
               replicas:
                 default: 1
                 format: int32
@@ -436,6 +504,148 @@ spec:
                 - Ready
                 - Degraded
                 type: string
+              placement:
+                nullable: true
+                properties:
+                  attempts:
+                    default: []
+                    items:
+                      properties:
+                        groupSize:
+                          format: uint32
+                          minimum: 0.0
+                          type: integer
+                        outcome:
+                          type: string
+                        spansCards:
+                          type: boolean
+                        warmupItlMs:
+                          format: double
+                          nullable: true
+                          type: number
+                        warmupTtftMs:
+                          format: double
+                          nullable: true
+                          type: number
+                      required:
+                      - groupSize
+                      - outcome
+                      - spansCards
+                      type: object
+                    type: array
+                  conditions:
+                    default: []
+                    items:
+                      properties:
+                        message:
+                          nullable: true
+                          type: string
+                        reason:
+                          nullable: true
+                          type: string
+                        status:
+                          type: string
+                        type:
+                          type: string
+                      required:
+                      - status
+                      - type
+                      type: object
+                    type: array
+                  failedSizes:
+                    default: []
+                    description: Warm-up이 실패한 그룹 크기(다음 후보 선택에서 제외).
+                    items:
+                      format: uint32
+                      minimum: 0.0
+                      type: integer
+                    type: array
+                  message:
+                    nullable: true
+                    type: string
+                  moving:
+                    default: false
+                    description: 재배치 롤아웃이 끝나기 전까지 `true`.
+                    type: boolean
+                  report:
+                    nullable: true
+                    properties:
+                      itlP95Ms:
+                        format: double
+                        nullable: true
+                        type: number
+                      kvUsagePct:
+                        format: double
+                        nullable: true
+                        type: number
+                      notes:
+                        default: []
+                        items:
+                          type: string
+                        type: array
+                      preemptions:
+                        format: uint64
+                        minimum: 0.0
+                        nullable: true
+                        type: integer
+                      ttftP95Ms:
+                        format: double
+                        nullable: true
+                        type: number
+                      verdict:
+                        description: '`Pass` | `Warn` | `Unknown`'
+                        type: string
+                    required:
+                    - verdict
+                    type: object
+                  revision:
+                    default: 0
+                    description: 재배치(이동) 리비전. 어노테이션 요청은 더 큰 리비전만 채택한다.
+                    format: uint64
+                    minimum: 0.0
+                    type: integer
+                  selected:
+                    description: 플래너가 고른 배치(한 번 정하면 재고가 변해도 spec 지문이 같은 동안 유지한다).
+                    nullable: true
+                    properties:
+                      cards:
+                        description: 허용 카드(`sid`) 목록 — DRA claim 셀렉터로 고정된다.
+                        items:
+                          type: string
+                        type: array
+                      groupSize:
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                      nodes:
+                        items:
+                          type: string
+                        type: array
+                      product:
+                        type: string
+                      rationale:
+                        type: string
+                      replicas:
+                        format: uint32
+                        minimum: 0.0
+                        type: integer
+                      spansCards:
+                        type: boolean
+                    required:
+                    - cards
+                    - groupSize
+                    - nodes
+                    - product
+                    - rationale
+                    - replicas
+                    - spansCards
+                    type: object
+                  specKey:
+                    description: 플래너 입력(제품·프로파일·엔진 등)의 지문. 바뀌면 재계획한다.
+                    type: string
+                required:
+                - specKey
+                type: object
               readyReplicas:
                 default: 0
                 format: int32

@@ -23,7 +23,7 @@ use crate::crd::{NopsyModel, NopsyModelStatus, Phase};
 use crate::plan::{DeployObs, JobState, Observed, Plan, Step, merge, plan};
 use crate::render::{CATALOG_CONFIGMAP, HASH_KEY, Unit, render};
 
-const MANAGER: &str = "nopsy-operator";
+pub(crate) const MANAGER: &str = "nopsy-operator";
 const FINALIZER: &str = "nopsy.ai/finalizer";
 const CATALOG_KEY: &str = "models.yaml";
 
@@ -37,7 +37,7 @@ pub enum Error {
     NoNamespace,
 }
 
-async fn apply<K>(client: &Client, ns: &str, obj: &K) -> Result<K, Error>
+pub(crate) async fn apply<K>(client: &Client, ns: &str, obj: &K) -> Result<K, Error>
 where
     K: Resource<Scope = NamespaceResourceScope> + Clone + DeserializeOwned + Serialize + Debug,
     K::DynamicType: Default,
@@ -49,7 +49,7 @@ where
         .await?)
 }
 
-fn job_state(job: &Job) -> JobState {
+pub(crate) fn job_state(job: &Job) -> JobState {
     let st = job.status.clone().unwrap_or_default();
     if st.succeeded.unwrap_or(0) > 0 {
         return JobState::Succeeded;
@@ -65,9 +65,15 @@ fn job_state(job: &Job) -> JobState {
     }
 }
 
-fn deploy_obs(d: &Deployment) -> DeployObs {
+pub(crate) fn deploy_obs(d: &Deployment) -> DeployObs {
     let st = d.status.clone().unwrap_or_default();
-    let ready = st.ready_replicas.unwrap_or(0);
+    let mut ready = st.ready_replicas.unwrap_or(0);
+    // 컨트롤러가 최신 세대를 아직 관측하지 않았다면 상태(`updatedReplicas` 등)는 이전 템플릿의 것이다.
+    if let (Some(g), Some(og)) = (d.metadata.generation, st.observed_generation)
+        && og < g
+    {
+        ready = 0;
+    }
     DeployObs {
         spec_hash: d
             .spec
@@ -79,7 +85,7 @@ fn deploy_obs(d: &Deployment) -> DeployObs {
     }
 }
 
-async fn observe(client: &Client, ns: &str, u: &Unit) -> Result<Observed, Error> {
+pub(crate) async fn observe(client: &Client, ns: &str, u: &Unit) -> Result<Observed, Error> {
     let jobs: Api<Job> = Api::namespaced(client.clone(), ns);
     let deps: Api<Deployment> = Api::namespaced(client.clone(), ns);
     let job = jobs.get_opt(&u.warmup.name_any()).await?;
@@ -91,7 +97,7 @@ async fn observe(client: &Client, ns: &str, u: &Unit) -> Result<Observed, Error>
 }
 
 /// 렌더러가 만든 JSON 오브젝트(Gateway API·InferencePool 등 `k8s-openapi`에 없는 종류 포함)를 적용한다.
-async fn apply_value(client: &Client, ns: &str, v: &serde_json::Value) -> Result<(), Error> {
+pub(crate) async fn apply_value(client: &Client, ns: &str, v: &serde_json::Value) -> Result<(), Error> {
     let api_version = v["apiVersion"].as_str().unwrap_or_default();
     let kind = v["kind"].as_str().unwrap_or_default();
     let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
@@ -117,7 +123,12 @@ async fn apply_value(client: &Client, ns: &str, v: &serde_json::Value) -> Result
     Ok(())
 }
 
-async fn patch_status(client: &Client, ns: &str, name: &str, status: &NopsyModelStatus) -> Result<(), Error> {
+pub(crate) async fn patch_status(
+    client: &Client,
+    ns: &str,
+    name: &str,
+    status: &NopsyModelStatus,
+) -> Result<(), Error> {
     let api: Api<NopsyModel> = Api::namespaced(client.clone(), ns);
     api.patch_status(
         name,
@@ -129,7 +140,7 @@ async fn patch_status(client: &Client, ns: &str, name: &str, status: &NopsyModel
 }
 
 /// 네임스페이스의 모든 CR로 카탈로그 ConfigMap을 다시 만든다(`exclude`는 삭제 중인 CR).
-async fn sync_catalog(client: &Client, ns: &str, exclude: Option<&str>) -> Result<(), Error> {
+pub(crate) async fn sync_catalog(client: &Client, ns: &str, exclude: Option<&str>) -> Result<(), Error> {
     let crs_api: Api<NopsyModel> = Api::namespaced(client.clone(), ns);
     let cms: Api<ConfigMap> = Api::namespaced(client.clone(), ns);
     let crs: Vec<NopsyModel> = crs_api
@@ -163,7 +174,7 @@ async fn sync_catalog(client: &Client, ns: &str, exclude: Option<&str>) -> Resul
 }
 
 /// 현재 해시가 아닌 Warm-up Job 정리(Ready 이후에만).
-async fn delete_stale_warmups(client: &Client, ns: &str, model: &str, hash: &str) -> Result<(), Error> {
+pub(crate) async fn delete_stale_warmups(client: &Client, ns: &str, model: &str, hash: &str) -> Result<(), Error> {
     let jobs: Api<Job> = Api::namespaced(client.clone(), ns);
     let lp = ListParams::default().labels(&format!("nopsy.ai/model={model},nopsy.ai/role=warmup"));
     for j in jobs.list(&lp).await?.items {
@@ -178,6 +189,18 @@ async fn delete_stale_warmups(client: &Client, ns: &str, model: &str, hash: &str
 
 /// 한 번의 조정. 반환값은 다음 재조정까지의 대기.
 pub async fn reconcile_once(nm: &NopsyModel, client: &Client) -> Result<Duration, Error> {
+    reconcile_once_with(nm, client, &crate::auto::defrag_config()).await
+}
+
+/// `reconcile_once` + 조각모음 설정 주입(테스트·임베딩용). 수동 모드는 설정을 쓰지 않는다.
+pub async fn reconcile_once_with(
+    nm: &NopsyModel,
+    client: &Client,
+    defrag: &crate::defrag::DefragConfig,
+) -> Result<Duration, Error> {
+    if nm.spec.is_auto() {
+        return crate::auto::reconcile_auto(nm, client, defrag).await;
+    }
     let ns = nm.namespace().ok_or(Error::NoNamespace)?;
     let name = nm.name_any();
     let rendered = match render(nm) {

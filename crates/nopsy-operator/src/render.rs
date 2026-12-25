@@ -5,10 +5,11 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::apps::v1::{Deployment, DeploymentSpec, DeploymentStrategy, RollingUpdateDeployment};
 use k8s_openapi::api::batch::v1::{Job, JobSpec};
 use k8s_openapi::api::core::v1::{
-    Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource, HTTPGetAction, ObjectFieldSelector,
-    PersistentVolumeClaim, PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PodResourceClaim, PodSpec,
-    PodTemplateSpec, Probe, ResourceClaim, ResourceRequirements, Service, ServicePort, ServiceSpec, TCPSocketAction,
-    Volume, VolumeMount, VolumeResourceRequirements,
+    Affinity, Container, ContainerPort, EmptyDirVolumeSource, EnvVar, EnvVarSource, HTTPGetAction, NodeAffinity,
+    NodeSelector, NodeSelectorRequirement, NodeSelectorTerm, ObjectFieldSelector, PersistentVolumeClaim,
+    PersistentVolumeClaimSpec, PersistentVolumeClaimVolumeSource, PodResourceClaim, PodSpec, PodTemplateSpec, Probe,
+    ResourceClaim, ResourceRequirements, Service, ServicePort, ServiceSpec, TCPSocketAction, Volume, VolumeMount,
+    VolumeResourceRequirements,
 };
 use k8s_openapi::api::resource::v1::{
     CELDeviceSelector, DeviceClaim, DeviceConstraint, DeviceRequest, DeviceSelector, ExactDeviceRequest,
@@ -21,8 +22,10 @@ use kube::Resource;
 use nopsy_common::ModelSpec;
 
 use crate::args::{self, CACHE_ROOT, PORT, Role};
-use crate::crd::{NopsyModel, NopsyModelSpec, OffloadTier};
+use crate::crd::{NopsyModel, NopsyModelSpec, OffloadTier, PlacementChoice, TaskKind};
 use crate::hash::observed_spec_hash;
+use crate::inventory::INSTANCE_LABEL;
+use crate::placement::{self, pin_hash};
 use crate::router;
 use crate::validate::{effective_impl, validate};
 
@@ -92,21 +95,48 @@ fn env(pairs: &[(String, String)]) -> Vec<EnvVar> {
         .collect()
 }
 
+/// 자동 배치(M7) 렌더 힌트: 플래너가 고른 선택 + 이동 중 여부.
+#[derive(Debug, Clone)]
+pub struct Placed<'a> {
+    pub choice: &'a PlacementChoice,
+    /// 재배치 롤아웃 중이면 새 Pod를 먼저 띄운다(`maxSurge 1`).
+    pub moving: bool,
+}
+
 /// Warm-up 컨테이너 스크립트: 서버를 띄워 `/health`가 응답하면(컴파일·warm-up 완료) 서버를 종료하고 성공으로 끝낸다.
-fn warmup_script(port: u16) -> String {
+/// `measure_model`이 있으면 종료 전에 짧은 요청 2회로 TTFT·토큰 간 지연을 재서 종료 메시지(`/dev/termination-log`)에 남긴다
+/// (측정 실패는 Warm-up 실패가 아니다).
+fn warmup_script(port: u16, measure_model: Option<&str>) -> String {
+    let measure = measure_model.map_or_else(String::new, |m| {
+        let req = |n: u32| {
+            format!(
+                "curl -s -o /dev/null -w '%{{time_total}}' -H 'content-type: application/json' \
+-d '{{\"model\":\"{m}\",\"prompt\":\"Hello\",\"max_tokens\":{n},\"temperature\":0}}' \
+http://127.0.0.1:{port}/v1/completions"
+            )
+        };
+        format!(
+            "t1=$({}) && t2=$({}) && awk -v a=\"$t1\" -v b=\"$t2\" \
+'BEGIN{{printf \"ttft_ms=%.1f itl_ms=%.2f\", a*1000, (b-a)*1000/64}}' > /dev/termination-log || true; ",
+            req(1),
+            req(65)
+        )
+    });
     format!(
         "vllm \"$@\" & pid=$!; \
 until curl -sf http://127.0.0.1:{port}/health >/dev/null; do \
 kill -0 $pid 2>/dev/null || {{ wait $pid; exit 1; }}; sleep 5; done; \
-kill $pid; wait $pid; exit 0"
+{measure}kill $pid; wait $pid; exit 0"
     )
 }
 
 struct Ctx<'a> {
     cr_name: &'a str,
+    ns: &'a str,
     spec: &'a NopsyModelSpec,
     role: Role,
     serve: args::Serve,
+    placed: Option<&'a Placed<'a>>,
 }
 
 impl Ctx<'_> {
@@ -115,6 +145,14 @@ impl Ctx<'_> {
         match self.role {
             Role::Agg => self.cr_name.to_string(),
             r => format!("{}-{}", self.cr_name, r.as_str()),
+        }
+    }
+
+    /// claim 템플릿 이름. 자동 배치는 카드 핀이 바뀌면 이름이 바뀐다(`ResourceClaimTemplate.spec`은 불변).
+    fn claim_name(&self) -> String {
+        match self.placed {
+            Some(p) => format!("{}-npu-{}", self.base(), pin_hash(p.choice)),
+            None => format!("{}-npu", self.base()),
         }
     }
 }
@@ -151,7 +189,14 @@ fn pod_spec(c: &Ctx, warmup: bool) -> PodSpec {
         name: "vllm".into(),
         image: Some(spec.image.clone()),
         command: Some(if warmup {
-            vec!["/bin/sh".into(), "-c".into(), warmup_script(port), "vllm-warmup".into()]
+            let measure =
+                (c.placed.is_some() && spec.task == TaskKind::Chat).then_some(spec.served_model_name.as_str());
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                warmup_script(port, measure),
+                "vllm-warmup".into(),
+            ]
         } else {
             vec!["vllm".into()]
         }),
@@ -242,10 +287,26 @@ fn pod_spec(c: &Ctx, warmup: bool) -> PodSpec {
         init_containers: init.map(|i| vec![i]),
         resource_claims: Some(vec![PodResourceClaim {
             name: "npu".into(),
-            resource_claim_template_name: Some(format!("{}-npu", c.base())),
+            resource_claim_template_name: Some(c.claim_name()),
             ..PodResourceClaim::default()
         }]),
         node_selector: rds.then(|| BTreeMap::from([("rebellions.ai/rds.present".to_string(), "true".to_string())])),
+        affinity: c.placed.map(|p| Affinity {
+            node_affinity: Some(NodeAffinity {
+                required_during_scheduling_ignored_during_execution: Some(NodeSelector {
+                    node_selector_terms: vec![NodeSelectorTerm {
+                        match_expressions: Some(vec![NodeSelectorRequirement {
+                            key: "kubernetes.io/hostname".into(),
+                            operator: "In".into(),
+                            values: Some(p.choice.nodes.clone()),
+                        }]),
+                        ..NodeSelectorTerm::default()
+                    }],
+                }),
+                ..NodeAffinity::default()
+            }),
+            ..Affinity::default()
+        }),
         restart_policy: warmup.then(|| "Never".to_string()),
         volumes: Some(vec![
             Volume {
@@ -285,10 +346,18 @@ fn health_probe(port: u16, period: i32, failures: i32) -> Probe {
 /// DRA claim: NPU(+ P/D면 dranet RoCE NIC). 두 역할은 같은 NPU 수를 요청한다.
 fn claim_template(c: &Ctx, meta: ObjectMeta) -> ResourceClaimTemplate {
     let spec = c.spec;
-    let expr = format!(
+    let mut expr = format!(
         "device.attributes[\"{DEVICE_CLASS}\"].productName == \"{}\"",
         spec.npu.product.as_str()
     );
+    if let Some(p) = c.placed {
+        // 플래너가 고른 카드만 쓰게 고정한다.
+        let cards: Vec<String> = p.choice.cards.iter().map(|s| format!("\"{s}\"")).collect();
+        expr.push_str(&format!(
+            " && device.attributes[\"{DEVICE_CLASS}\"].sid in [{}]",
+            cards.join(", ")
+        ));
+    }
     let mut requests = vec![DeviceRequest {
         name: "npu".into(),
         exactly: Some(ExactDeviceRequest {
@@ -303,6 +372,16 @@ fn claim_template(c: &Ctx, meta: ObjectMeta) -> ResourceClaimTemplate {
         ..DeviceRequest::default()
     }];
     let mut constraints: Vec<DeviceConstraint> = Vec::new();
+    if c.placed
+        .is_some_and(|p| !p.choice.spans_cards && p.choice.group_size > 1)
+    {
+        // 카드 안 그룹은 같은 카드(같은 `sid`)에서만 할당한다.
+        constraints.push(DeviceConstraint {
+            requests: Some(vec!["npu".into()]),
+            match_attribute: Some(format!("{DEVICE_CLASS}/sid")),
+            ..DeviceConstraint::default()
+        });
+    }
     if spec.npu.same_pcie_root {
         constraints.push(DeviceConstraint {
             requests: Some(vec!["npu".into()]),
@@ -338,6 +417,13 @@ fn claim_template(c: &Ctx, meta: ObjectMeta) -> ResourceClaimTemplate {
     ResourceClaimTemplate {
         metadata: meta,
         spec: ResourceClaimTemplateSpec {
+            metadata: c.placed.map(|_| ObjectMeta {
+                labels: Some(BTreeMap::from([(
+                    INSTANCE_LABEL.to_string(),
+                    placement::instance(c.ns, c.cr_name),
+                )])),
+                ..ObjectMeta::default()
+            }),
             spec: ResourceClaimSpec {
                 devices: Some(DeviceClaim {
                     requests: Some(requests),
@@ -345,14 +431,35 @@ fn claim_template(c: &Ctx, meta: ObjectMeta) -> ResourceClaimTemplate {
                     ..DeviceClaim::default()
                 }),
             },
-            ..ResourceClaimTemplateSpec::default()
         },
     }
 }
 
 pub fn render(nm: &NopsyModel) -> Result<Rendered, Vec<String>> {
-    let spec = &nm.spec;
-    validate(spec)?;
+    render_with(nm, None)
+}
+
+/// 자동 배치(`placement.mode: auto`)는 플래너 선택(`placed`)이 있어야 렌더링된다. 수동 모드는 `placed`를 무시한다.
+pub fn render_with(nm: &NopsyModel, placed: Option<&Placed>) -> Result<Rendered, Vec<String>> {
+    let effective;
+    let (spec, placed) = if nm.spec.is_auto() {
+        let mut errs = placement::validate_auto(&nm.spec);
+        if let Err(e) = validate(&placement::provisional_spec(&nm.spec)) {
+            errs.extend(e);
+        }
+        if !errs.is_empty() {
+            return Err(errs);
+        }
+        let Some(p) = placed else {
+            return Err(vec!["placement.mode auto: no placement decided yet".into()]);
+        };
+        effective = placement::effective_spec(&nm.spec, p.choice);
+        validate(&effective)?;
+        (&effective, Some(p))
+    } else {
+        validate(&nm.spec)?;
+        (&nm.spec, None)
+    };
     let cr_name = nm.metadata.name.clone().unwrap_or_default();
     let ns = nm.metadata.namespace.clone();
     let hash = observed_spec_hash(spec);
@@ -393,9 +500,11 @@ pub fn render(nm: &NopsyModel) -> Result<Rendered, Vec<String>> {
     for (role, replicas) in roles {
         let ctx = Ctx {
             cr_name: &cr_name,
+            ns: ns.as_deref().unwrap_or(""),
             spec,
             role,
             serve: args::serve_role(spec, role),
+            placed,
         };
         let base = ctx.base();
         let role_labels: Vec<(&str, &str)> = {
@@ -411,7 +520,7 @@ pub fn render(nm: &NopsyModel) -> Result<Rendered, Vec<String>> {
         };
         let selector: BTreeMap<String, String> = labels(model, &role_labels);
 
-        let claim = claim_template(&ctx, meta(format!("{base}-npu"), labels(model, &[]), true));
+        let claim = claim_template(&ctx, meta(ctx.claim_name(), labels(model, &[]), true));
 
         // Warm-up Job: 서빙과 같은 이미지·인자. Pod에는 `nopsy.ai/model`을 붙이지 않아
         // telemetry·Service·InferencePool이 서빙 엔드포인트로 오인하지 않게 한다.
@@ -447,7 +556,11 @@ pub fn render(nm: &NopsyModel) -> Result<Rendered, Vec<String>> {
             ..Job::default()
         };
 
-        // 서빙 Deployment: NPU가 한정되어 있으므로 maxSurge 0.
+        // 서빙 Deployment: NPU가 한정되어 있으므로 maxSurge 0. 재배치(이동) 롤아웃만 새 카드에 먼저 띄운다(make-before-break).
+        let (max_surge, max_unavailable) = match placed {
+            Some(p) if p.moving => (1, i32::from(replicas >= 2)),
+            _ => (0, 1),
+        };
         let deployment = Deployment {
             metadata: meta(base.clone(), labels(model, &role_labels), true),
             spec: Some(DeploymentSpec {
@@ -459,8 +572,8 @@ pub fn render(nm: &NopsyModel) -> Result<Rendered, Vec<String>> {
                 strategy: Some(DeploymentStrategy {
                     type_: Some("RollingUpdate".into()),
                     rolling_update: Some(RollingUpdateDeployment {
-                        max_surge: Some(IntOrString::Int(0)),
-                        max_unavailable: Some(IntOrString::Int(1)),
+                        max_surge: Some(IntOrString::Int(max_surge)),
+                        max_unavailable: Some(IntOrString::Int(max_unavailable)),
                     }),
                 }),
                 template: PodTemplateSpec {

@@ -1,0 +1,25 @@
+# 자동 배치(M7): npu.devicesPerReplica·replicas는 플래너가 정한다(devicesPerReplica는 자리표시값).
+# 모델 프로파일은 사용자가 선언한다(HF id만으로는 크기를 알 수 없음).
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata:
+  name: exaone-32b-auto
+  namespace: nopsy-serving
+spec:
+  servedModelName: exaone-3.5-32b
+  source: { hfId: LGAI-EXAONE/EXAONE-3.5-32B-Instruct, revision: 0123456789abcdef0123456789abcdef01234567 }
+  task: chat
+  image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+  npu: { product: RBLN-CA25, devicesPerReplica: 1 }
+  replicas: 4            # 자동 배치에서는 replica 상한(placement.maxReplicas 생략 시)
+  engine: { modelImpl: transformers, maxModelLen: 8192, blockSize: 4096, maxNumBatchedTokens: 128, maxNumSeqs: 4 }
+  compileCache: { storageClassName: rwx, size: 200Gi }
+  placement:
+    mode: auto
+    objective: throughput          # throughput | latency
+    profile:
+      paramsB: 32
+      weightDtype: int8            # fp16 | bf16 | int8 | fp8 (제품 사양표가 허용하는 것만)
+      kvBytesPerToken: 262144      # 64층 × 2 × KV헤드 8 × 헤드차원 128 × 2바이트
+      minConcurrentSeqs: 4
+    slo: { ttftP95Ms: 2000, itlP95Ms: 60 }

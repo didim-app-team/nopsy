@@ -63,6 +63,7 @@ fn status(phase: Phase, hash: &str, obs: &Observed, message: Option<String>) -> 
             cond("WarmedUp", warmed, if warmed { "Succeeded" } else { "Pending" }),
             cond("Ready", phase == Phase::Ready, &format!("{phase:?}")),
         ],
+        placement: None,
     }
 }
 

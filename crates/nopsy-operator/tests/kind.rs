@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use k8s_openapi::api::apps::v1::Deployment;
 use k8s_openapi::api::batch::v1::Job;
 use k8s_openapi::api::core::v1::{ConfigMap, Namespace, PersistentVolumeClaim, Service};
-use k8s_openapi::api::resource::v1::ResourceClaimTemplate;
+use k8s_openapi::api::resource::v1::{ResourceClaimTemplate, ResourceSlice};
 use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
 use kube::api::{DeleteParams, ListParams, Patch, PatchParams, PostParams};
 use kube::config::{KubeConfigOptions, Kubeconfig};
@@ -163,4 +163,119 @@ async fn wait_crd(client: &Client, ns: &str) -> Client {
     })
     .await;
     client.clone()
+}
+
+/// 자동 배치: 실제 API 서버에서 ResourceSlice 재고를 읽어 배치하고, 생성한 DRA claim(CEL `sid in [...]`·`matchAttribute`)이
+/// API 서버의 CEL 컴파일 검증(admission)을 통과하는지 확인한다.
+#[tokio::test]
+#[ignore = "needs a kind cluster (NOPSY_TEST_KUBE_CONTEXT)"]
+async fn auto_placement_reads_slices_and_real_api_server_accepts_pinned_claim() {
+    let Ok(ctx) = std::env::var("NOPSY_TEST_KUBE_CONTEXT") else {
+        eprintln!("NOPSY_TEST_KUBE_CONTEXT not set; skipping");
+        return;
+    };
+    let cfg = Config::from_custom_kubeconfig(
+        Kubeconfig::read().unwrap(),
+        &KubeConfigOptions {
+            context: Some(ctx),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let client = Client::try_from(cfg).unwrap();
+    let pid = std::process::id();
+    let ns = format!("nopsy-auto-{pid}");
+    let pp = PatchParams::apply("nopsy-it").force();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crd: CustomResourceDefinition = serde_yaml::from_str(
+        &std::fs::read_to_string(root.join("../../deploy/k8s/base/crd/nopsymodels.nopsy.ai.yaml")).unwrap(),
+    )
+    .unwrap();
+    Api::<CustomResourceDefinition>::all(client.clone())
+        .patch("nopsymodels.nopsy.ai", &pp, &Patch::Apply(&crd))
+        .await
+        .unwrap();
+    let nsapi: Api<Namespace> = Api::all(client.clone());
+    nsapi
+        .create(
+            &PostParams::default(),
+            &serde_json::from_value(serde_json::json!({"metadata": {"name": ns}})).unwrap(),
+        )
+        .await
+        .unwrap();
+    let crs: Api<NopsyModel> = Api::namespaced(wait_crd(&client, &ns).await, &ns);
+
+    // 재고: 2노드 × 카드 4장 × 칩 4개(ATOM-Max)
+    let slices: Api<ResourceSlice> = Api::all(client.clone());
+    let mut slice_names = Vec::new();
+    for node in ["it-n1", "it-n2"] {
+        let name = format!("{node}-{pid}");
+        let devices: Vec<serde_json::Value> = (0..16)
+            .map(|i| {
+                serde_json::json!({"name": format!("rbln{i}"), "attributes": {
+                    "productName": {"string": "RBLN-CA25"}, "sid": {"string": format!("{node}-card{}", i / 4)}}})
+            })
+            .collect();
+        let slice: ResourceSlice = serde_json::from_value(serde_json::json!({
+            "apiVersion": "resource.k8s.io/v1", "kind": "ResourceSlice", "metadata": {"name": name},
+            "spec": {"driver": "npu.rebellions.ai", "nodeName": node,
+                     "pool": {"name": node, "generation": 1, "resourceSliceCount": 1}, "devices": devices}
+        }))
+        .unwrap();
+        slices.create(&PostParams::default(), &slice).await.unwrap();
+        slice_names.push(name);
+    }
+
+    let controller = tokio::spawn(nopsy_operator::controller::run(client.clone()));
+    let mut nm: NopsyModel = serde_yaml::from_str(
+        &std::fs::read_to_string(root.join("../../deploy/k8s/base/samples/auto/exaone-32b-auto.yaml")).unwrap(),
+    )
+    .unwrap();
+    nm.metadata.namespace = Some(ns.clone());
+    crs.create(&PostParams::default(), &nm).await.unwrap();
+
+    let cr = wait("placement selected", || async {
+        let c = crs.get("exaone-32b-auto").await.unwrap();
+        c.status
+            .as_ref()
+            .and_then(|s| s.placement.as_ref())
+            .is_some_and(|p| p.selected.is_some())
+            .then_some(c)
+    })
+    .await;
+    let sel = cr.status.unwrap().placement.unwrap().selected.unwrap();
+    assert_eq!((sel.group_size, sel.spans_cards, sel.replicas), (4, false, 4));
+    // 실제 API 서버가 CEL(`sid in [...]`)·matchAttribute가 든 claim 템플릿을 받아들였다.
+    let t = wait("pinned claim template", || async {
+        let l = Api::<ResourceClaimTemplate>::namespaced(client.clone(), &ns)
+            .list(&ListParams::default())
+            .await
+            .unwrap()
+            .items;
+        l.into_iter().next()
+    })
+    .await;
+    let devices = t.spec.spec.devices.unwrap();
+    let cel = devices.requests.unwrap()[0].exactly.clone().unwrap().selectors.unwrap()[0]
+        .cel
+        .clone()
+        .unwrap()
+        .expression;
+    assert!(cel.contains("sid in ["), "{cel}");
+    assert_eq!(
+        devices.constraints.unwrap()[0].match_attribute.as_deref(),
+        Some("npu.rebellions.ai/sid")
+    );
+
+    crs.delete("exaone-32b-auto", &DeleteParams::default()).await.unwrap();
+    wait("CR gone", || async {
+        crs.get_opt("exaone-32b-auto").await.unwrap().is_none().then_some(())
+    })
+    .await;
+    controller.abort();
+    for n in slice_names {
+        slices.delete(&n, &DeleteParams::default()).await.unwrap();
+    }
+    nsapi.delete(&ns, &DeleteParams::default()).await.unwrap();
 }

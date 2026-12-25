@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use http::{Request, Response};
 use kube::client::Body;
-use nopsy_operator::controller::{cleanup, reconcile_once};
+use nopsy_operator::controller::{cleanup, reconcile_once, reconcile_once_with};
 use nopsy_operator::crd::{NopsyModel, Phase};
 use serde_json::{Value, json};
 
@@ -60,6 +60,12 @@ impl Fake {
         let method = req.method().to_string();
         let path = req.uri().path().to_string();
         let query = req.uri().query().unwrap_or("").to_string();
+        let content_type = req
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
         let bytes = req.into_body().collect_bytes().await.unwrap();
         let mut st = self.0.lock().unwrap();
         st.log.push((method.clone(), path.clone()));
@@ -97,6 +103,13 @@ impl Fake {
                         return (404, status_json(404, "NotFound"));
                     };
                     o["status"] = body["status"].clone();
+                    return (200, o.clone());
+                }
+                if content_type.contains("merge-patch") {
+                    let Some(o) = st.objects.get_mut(&path) else {
+                        return (404, status_json(404, "NotFound"));
+                    };
+                    json_merge(o, &body);
                     return (200, o.clone());
                 }
                 let mut obj = body;
@@ -146,7 +159,37 @@ impl Fake {
 }
 
 fn is_collection(path: &str) -> bool {
-    path.ends_with("/nopsymodels") || path.ends_with("/jobs")
+    [
+        "/nopsymodels",
+        "/jobs",
+        "/resourceslices",
+        "/resourceclaims",
+        "/resourceclaimtemplates",
+        "/pods",
+    ]
+    .iter()
+    .any(|s| path.ends_with(s))
+}
+
+/// JSON merge patch(RFC 7386).
+fn json_merge(target: &mut Value, patch: &Value) {
+    if let Value::Object(p) = patch {
+        if !target.is_object() {
+            *target = json!({});
+        }
+        for (k, v) in p {
+            if v.is_null() {
+                target.as_object_mut().unwrap().remove(k);
+            } else {
+                json_merge(
+                    target.as_object_mut().unwrap().entry(k.clone()).or_insert(Value::Null),
+                    v,
+                );
+            }
+        }
+    } else {
+        *target = patch.clone();
+    }
 }
 
 fn cr_json(extra_spec: Value) -> Value {
@@ -520,4 +563,397 @@ async fn pd_roles_warm_up_independently_then_roll_out_and_pool_is_cataloged() {
         models[0].pool_endpoint.as_deref(),
         Some("http://minimax-gateway-istio.nopsy-serving.svc.cluster.local:80")
     );
+}
+
+// ---------------------------------------------------------------- M7 자동 배치
+
+const SLICES: &str = "/apis/resource.k8s.io/v1/resourceslices";
+const CLAIMS: &str = "/apis/resource.k8s.io/v1/resourceclaims";
+const CLAIM_TEMPLATES: &str = "/apis/resource.k8s.io/v1/namespaces/nopsy-serving/resourceclaimtemplates";
+
+fn slice_json(node: &str, cards: usize, dpc: usize) -> Value {
+    let devices: Vec<Value> = (0..cards * dpc)
+        .map(|i| {
+            json!({"name": format!("rbln{i}"), "attributes": {
+                "productName": {"string": "RBLN-CA25"}, "sid": {"string": format!("{node}-card{}", i / dpc)}}})
+        })
+        .collect();
+    json!({"apiVersion":"resource.k8s.io/v1","kind":"ResourceSlice","metadata":{"name":node},
+           "spec":{"driver":"npu.rebellions.ai","nodeName":node,
+                   "pool":{"name":node,"generation":1,"resourceSliceCount":1},"devices":devices}})
+}
+
+fn put_inventory(fake: &Fake, nodes: &[(&str, usize)]) {
+    for (n, cards) in nodes {
+        fake.put(&format!("{SLICES}/{n}"), slice_json(n, *cards, 4));
+    }
+}
+
+fn put_claim(fake: &Fake, name: &str, node: &str, devices: &[&str], instance: &str) {
+    let results: Vec<Value> = devices
+        .iter()
+        .map(|d| json!({"request":"npu","driver":"npu.rebellions.ai","pool":node,"device":d}))
+        .collect();
+    fake.put(
+        &format!("{CLAIMS}/{name}"),
+        json!({"apiVersion":"resource.k8s.io/v1","kind":"ResourceClaim",
+               "metadata":{"name":name,"namespace":NS,"labels":{"nopsy.ai/placement-instance":instance}},
+               "spec":{"devices":{"requests":[]}},
+               "status":{"allocation":{"devices":{"results":results}}}}),
+    );
+}
+
+/// 32B INT8(카드 1장에 들어감), replicas 2, auto.
+fn auto_cr(extra: Value) -> Value {
+    let mut c = cr_json(json!({
+        "replicas": 2,
+        "npu": {"product": "RBLN-CA25", "devicesPerReplica": 1},
+        "placement": {"mode": "auto", "profile": {"paramsB": 32, "weightDtype": "int8", "kvBytesPerToken": 262144, "minConcurrentSeqs": 4}},
+    }));
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        c["spec"][k] = v.clone();
+    }
+    c
+}
+
+fn all_jobs(fake: &Fake) -> Vec<String> {
+    fake.0
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .filter(|k| k.contains("/jobs/"))
+        .cloned()
+        .collect()
+}
+
+fn placement(fake: &Fake) -> Value {
+    fake.get(CR_PATH).unwrap()["status"]["placement"].clone()
+}
+
+fn set_job_status(fake: &Fake, path: &str, st: Value) {
+    fake.0.lock().unwrap().objects.get_mut(path).unwrap()["status"] = st;
+}
+
+fn claim_template_names(fake: &Fake) -> Vec<String> {
+    fake.0
+        .lock()
+        .unwrap()
+        .objects
+        .keys()
+        .filter_map(|k| k.strip_prefix(&format!("{CLAIM_TEMPLATES}/")).map(String::from))
+        .collect()
+}
+
+#[tokio::test]
+async fn auto_first_reconcile_selects_top_candidate_and_warms_up_with_pinned_claim() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, auto_cr(json!({})));
+    put_inventory(&fake, &[("n1", 4), ("n2", 4)]);
+    let client = fake.client();
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let w = fake.writes_since(m);
+    assert!(!w.iter().any(|x| x.contains("deployments")), "{w:?}");
+    assert_eq!(phase(&fake), "WarmingUp");
+    let pl = placement(&fake);
+    assert_eq!(pl["selected"]["groupSize"], 4);
+    assert_eq!(pl["selected"]["replicas"], 2);
+    assert_eq!(pl["selected"]["spansCards"], false);
+    assert_eq!(pl["conditions"][0]["type"], "Placed");
+    // 카드 고정 claim 템플릿(핀 해시 접미)과 Warm-up Job.
+    let names = claim_template_names(&fake);
+    assert_eq!(names.len(), 1);
+    assert!(names[0].starts_with("exaone-npu-"), "{names:?}");
+    let claim = fake.get(&format!("{CLAIM_TEMPLATES}/{}", names[0])).unwrap();
+    let cel = claim["spec"]["spec"]["devices"]["requests"][0]["exactly"]["selectors"][0]["cel"]["expression"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(cel.contains("sid in [") && cel.contains("n1-card0"), "{cel}");
+    assert_eq!(all_jobs(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn auto_without_inventory_is_pending_with_reasons_and_creates_nothing() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, auto_cr(json!({})));
+    let client = fake.client();
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(phase(&fake), "Pending");
+    let msg = fake.get(CR_PATH).unwrap()["status"]["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        msg.contains("no placement candidate") && msg.contains("재고 없음"),
+        "{msg}"
+    );
+    let w = fake.writes_since(m);
+    assert!(
+        !w.iter()
+            .any(|x| x.contains("jobs") || x.contains("deployments") || x.contains("resourceclaimtemplates")),
+        "{w:?}"
+    );
+    // 재고가 생기면 다음 조정에서 배치된다.
+    put_inventory(&fake, &[("n1", 4)]);
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(phase(&fake), "WarmingUp");
+    assert_eq!(placement(&fake)["selected"]["groupSize"], 4);
+}
+
+#[tokio::test]
+async fn auto_warmup_failure_tries_next_candidates_then_degrades() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, auto_cr(json!({})));
+    put_inventory(&fake, &[("n1", 4), ("n2", 4)]);
+    let client = fake.client();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let failed = json!({"failed": 2, "conditions":[{"type":"Failed","status":"True","reason":"BackoffLimitExceeded","message":"OOM"}]});
+    let mut seen_sizes = vec![placement(&fake)["selected"]["groupSize"].as_u64().unwrap()];
+    for _ in 0..2 {
+        let job = all_jobs(&fake)
+            .into_iter()
+            .find(|j| fake.get(j).unwrap()["status"].is_null())
+            .unwrap();
+        set_job_status(&fake, &job, failed.clone());
+        reconcile_once(&current(&fake).await, &client).await.unwrap();
+        seen_sizes.push(placement(&fake)["selected"]["groupSize"].as_u64().unwrap());
+    }
+    assert_eq!(seen_sizes, vec![4, 8, 16], "후보 순서대로 해시(=Job)가 바뀐다");
+    assert_eq!(all_jobs(&fake).len(), 3);
+    assert_eq!(phase(&fake), "WarmingUp");
+    // 마지막 후보도 실패 → 소진 → Degraded, 새 Job 없음.
+    let job = all_jobs(&fake)
+        .into_iter()
+        .find(|j| fake.get(j).unwrap()["status"].is_null())
+        .unwrap();
+    set_job_status(&fake, &job, failed);
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(phase(&fake), "Degraded");
+    let st = fake.get(CR_PATH).unwrap()["status"].clone();
+    assert!(st["message"].as_str().unwrap().contains("exhausted"), "{st}");
+    assert_eq!(st["placement"]["failedSizes"], json!([4, 8, 16]));
+    assert!(
+        !fake
+            .writes_since(m)
+            .iter()
+            .any(|x| x.contains("jobs") || x.contains("deployments"))
+    );
+    assert_eq!(all_jobs(&fake).len(), 3);
+}
+
+#[tokio::test]
+async fn auto_ready_records_warmup_measure_and_is_sticky() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, auto_cr(json!({})));
+    put_inventory(&fake, &[("n1", 4), ("n2", 4)]);
+    let client = fake.client();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let job = all_jobs(&fake).remove(0);
+    let job_name = job.rsplit('/').next().unwrap().to_string();
+    set_job_status(&fake, &job, json!({"succeeded": 1}));
+    // Warm-up Pod의 종료 메시지(TTFT·ITL).
+    fake.put(
+        "/api/v1/namespaces/nopsy-serving/pods/warm-1",
+        json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":"warm-1","namespace":NS,"labels":{"job-name":job_name}},
+               "status":{"containerStatuses":[{"name":"vllm","image":"x","imageID":"x","ready":false,"restartCount":0,
+                  "state":{"terminated":{"exitCode":0,"message":"ttft_ms=310.0 itl_ms=22.50"}}}]}}),
+    );
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let d = fake.get(DEPLOY).expect("deployment");
+    assert_eq!(d["spec"]["replicas"], 2);
+    let tmpl = d["spec"]["template"]["spec"].clone();
+    assert!(tmpl["affinity"]["nodeAffinity"].is_object());
+    deploy_ready(&fake, &d, 2);
+    // 재고가 완전히 바뀌어도(노드 1개만 남아도) 선택은 유지된다.
+    fake.0.lock().unwrap().objects.remove(&format!("{SLICES}/n2"));
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(phase(&fake), "Ready");
+    let pl = placement(&fake);
+    assert_eq!(pl["selected"]["replicas"], 2);
+    let att = &pl["attempts"][0];
+    assert_eq!(
+        (
+            att["outcome"].as_str().unwrap(),
+            att["warmupTtftMs"].as_f64().unwrap(),
+            att["warmupItlMs"].as_f64().unwrap()
+        ),
+        ("warm-up ok", 310.0, 22.5)
+    );
+    assert_eq!(pl["attempts"].as_array().unwrap().len(), 1, "중복 기록 없음");
+}
+
+#[tokio::test]
+async fn auto_allocation_mismatch_is_reported_in_conditions() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, auto_cr(json!({})));
+    put_inventory(&fake, &[("n1", 4)]);
+    let client = fake.client();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let sel_cards: Vec<String> = placement(&fake)["selected"]["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c.as_str().unwrap().to_string())
+        .collect();
+    // 계획에 없는 카드가 아니라, 4칩 그룹 대신 2칩만 할당된 claim.
+    put_claim(&fake, "c1", "n1", &["rbln0", "rbln1"], "nopsy-serving.exaone");
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let conds = placement(&fake)["conditions"].clone();
+    let alloc = conds
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "Allocated")
+        .unwrap()
+        .clone();
+    assert_eq!(alloc["status"], "False", "{sel_cards:?} {conds}");
+    assert!(alloc["message"].as_str().unwrap().contains("allocated 2 devices"));
+    // 계획과 같은 할당이면 일치.
+    put_claim(
+        &fake,
+        "c1",
+        "n1",
+        &["rbln0", "rbln1", "rbln2", "rbln3"],
+        "nopsy-serving.exaone",
+    );
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let alloc = placement(&fake)["conditions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "Allocated")
+        .unwrap()
+        .clone();
+    assert_eq!(alloc["status"], "True");
+}
+
+#[tokio::test]
+async fn auto_move_request_rolls_out_new_cards_first_and_old_pins_survive_until_ready() {
+    let fake = Fake::default();
+    fake.put(CR_PATH, auto_cr(json!({"replicas": 1})));
+    put_inventory(&fake, &[("n1", 4), ("n2", 4)]);
+    let client = fake.client();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let job = all_jobs(&fake).remove(0);
+    set_job_status(&fake, &job, json!({"succeeded": 1}));
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let d = fake.get(DEPLOY).unwrap();
+    deploy_ready(&fake, &d, 1);
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(phase(&fake), "Ready");
+    let old_claim = claim_template_names(&fake);
+    assert_eq!(old_claim.len(), 1);
+    let from = placement(&fake)["selected"]["cards"][0].as_str().unwrap().to_string();
+    let to = if from == "n2-card3" { "n2-card2" } else { "n2-card3" };
+    // 이동 요청.
+    let mut cr = fake.get(CR_PATH).unwrap();
+    cr["metadata"]["annotations"] =
+        json!({"nopsy.ai/placement-move": json!({"revision": 1, "cards": [to]}).to_string()});
+    fake.put(CR_PATH, {
+        let mut c = cr.clone();
+        c["status"] = fake.get(CR_PATH).unwrap()["status"].clone();
+        c
+    });
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let w = fake.writes_since(m);
+    assert!(
+        !w.iter().any(|x| x.starts_with("DELETE")),
+        "새 위치가 Ready가 되기 전에는 아무것도 지우지 않는다: {w:?}"
+    );
+    let pl = placement(&fake);
+    assert_eq!((pl["moving"].as_bool(), pl["revision"].as_u64()), (Some(true), Some(1)));
+    assert_eq!(pl["selected"]["cards"][0], to);
+    assert_eq!(pl["selected"]["nodes"][0], "n2");
+    let d = fake.get(DEPLOY).unwrap();
+    assert_eq!(d["spec"]["strategy"]["rollingUpdate"]["maxSurge"], 1);
+    assert_eq!(d["spec"]["strategy"]["rollingUpdate"]["maxUnavailable"], 0);
+    let names = claim_template_names(&fake);
+    assert_eq!(names.len(), 2, "옛 핀 claim 유지 + 새 핀 claim: {names:?}");
+    // 롤아웃 진행 중(새 템플릿 Pod 아직 없음) → 이동 중 유지, 옛 claim 유지.
+    fake.put(DEPLOY, {
+        let mut x = d.clone();
+        x["status"] = json!({"readyReplicas": 1, "updatedReplicas": 0, "replicas": 2});
+        x
+    });
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(placement(&fake)["moving"], true);
+    assert!(!fake.writes_since(m).iter().any(|x| x.starts_with("DELETE")));
+    // 새 Pod Ready → 이동 완료, 옛 claim 정리.
+    deploy_ready(&fake, &d, 1);
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(phase(&fake), "Ready");
+    assert_eq!(placement(&fake)["moving"], false);
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    let names = claim_template_names(&fake);
+    assert_eq!(names.len(), 1);
+    assert_ne!(names, old_claim);
+    // 같은 요청(리비전 1)을 다시 처리하지 않는다.
+    let m = fake.mark();
+    reconcile_once(&current(&fake).await, &client).await.unwrap();
+    assert_eq!(placement(&fake)["moving"], false);
+    let _ = m;
+    // 컴파일 캐시 재사용: 이동은 spec 해시를 바꾸지 않아 새 Warm-up Job이 없다.
+    assert_eq!(all_jobs(&fake).len(), 1);
+}
+
+#[tokio::test]
+async fn auto_waiting_model_triggers_defrag_move_request_only_when_enabled() {
+    use nopsy_operator::defrag::DefragConfig;
+    let fake = Fake::default();
+    // CA25 카드 분할 허용(관리자 사양표 덮어쓰기), n1: 카드 2장.
+    fake.put(
+        "/api/v1/namespaces/nopsy-serving/configmaps/nopsy-placement-specs",
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"nopsy-placement-specs"},
+               "data":{"products.yaml":"- {product: RBLN-CA25, devicesPerCard: 4, deviceMemoryGib: 16.0, allowCardSplit: true, dtypes: [fp16, bf16, int8]}\n"}}),
+    );
+    put_inventory(&fake, &[("n1", 2)]);
+    put_claim(&fake, "c-a", "n1", &["rbln0"], "nopsy-serving.small-a");
+    put_claim(&fake, "c-b", "n1", &["rbln4"], "nopsy-serving.small-b");
+    let small = |name: &str, card: &str| {
+        let mut c = auto_cr(json!({"replicas": 1}));
+        c["metadata"]["name"] = json!(name);
+        c["status"] = json!({"phase": "Ready", "placement": {"specKey": "x", "revision": 0,
+            "selected": {"product": "RBLN-CA25", "groupSize": 1, "replicas": 1, "spansCards": false,
+                         "cards": [card], "nodes": ["n1"], "rationale": "r"}}});
+        c
+    };
+    let base = "/apis/nopsy.ai/v1alpha1/namespaces/nopsy-serving/nopsymodels";
+    fake.put(&format!("{base}/small-a"), small("small-a", "n1-card0"));
+    fake.put(&format!("{base}/small-b"), small("small-b", "n1-card1"));
+    // 대기 모델: 40B INT8 → 4칩 그룹(카드 1장 전체)이 필요한데 빈 카드가 없다.
+    let mut big = auto_cr(json!({"replicas": 1}));
+    big["spec"]["placement"]["profile"]["paramsB"] = json!(40);
+    big["metadata"]["name"] = json!("big"); // 전역 지표 레지스트리를 다른 테스트와 공유하므로 고유 이름을 쓴다.
+    let big_path = format!("{base}/big");
+    fake.put(&big_path, big);
+    let load = |f: &Fake| -> NopsyModel { serde_json::from_value(f.get(&format!("{base}/big")).unwrap()).unwrap() };
+    let client = fake.client();
+    // 스위치 꺼짐(기본): 계획만 하고 어노테이션은 쓰지 않는다.
+    reconcile_once_with(&load(&fake), &client, &DefragConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(fake.get(&big_path).unwrap()["status"]["phase"], "Pending");
+    assert!(fake.get(&format!("{base}/small-a")).unwrap()["metadata"]["annotations"].is_null());
+    assert!(
+        nopsy_operator::metrics::global()
+            .render()
+            .contains(r#"nopsy_placement_defrag_moves_planned{model="big",namespace="nopsy-serving"} 1"#)
+    );
+    // 스위치 켜짐: 한 모델만 새 카드로 이동 요청.
+    let cfg = DefragConfig {
+        enabled: true,
+        ..DefragConfig::default()
+    };
+    reconcile_once_with(&load(&fake), &client, &cfg).await.unwrap();
+    let a = fake.get(&format!("{base}/small-a")).unwrap()["metadata"]["annotations"]["nopsy.ai/placement-move"].clone();
+    let b = fake.get(&format!("{base}/small-b")).unwrap()["metadata"]["annotations"]["nopsy.ai/placement-move"].clone();
+    assert_eq!((a.is_string(), b.is_null()), (true, true), "{a} {b}");
+    let req: Value = serde_json::from_str(a.as_str().unwrap()).unwrap();
+    assert_eq!(req, json!({"revision": 1, "cards": ["n1-card1"]}));
 }

@@ -69,6 +69,10 @@ kubectl -n nopsy-serving get nopsymodels          # PHASE: WarmingUp → Ready
 
 `spec.disaggregation`을 쓰는 CR은 prefill·decode 두 Deployment와 llm-d EPP·`InferencePool`·Gateway를 만든다. 추가 요건: Gateway API + Inference Extension CRD(`InferencePool` `inference.networking.k8s.io/v1`), Gateway 구현체(기본 `istio`; 다른 구현체는 `router.gatewayClassName`·`router.endpointUrl` 지정), dranet(RoCE NIC DRA 드라이버), `router.eppImage`·`routingSidecarImage`를 실제 이미지로 교체. 게이트웨이는 카탈로그의 `pool_endpoint`(기본 `http://<cr>-gateway-istio.nopsy-serving.svc.cluster.local:80`)를 단일 엔드포인트로 호출한다.
 
+### 자동 배치(`samples/auto/exaone-32b-auto.yaml`)
+
+`spec.placement.mode: auto`면 operator가 DRA `ResourceSlice`(드라이버 `npu.rebellions.ai`)로 노드·카드 재고를 읽어 그룹 크기·replica·카드를 고른다(`kubectl get nopsymodel <cr> -o jsonpath='{.status.placement}'`로 선택 근거·시도·성적표 확인). 모델 크기는 `placement.profile`로 선언한다. 제품 사양표(카드당 장치 수·장치 메모리·카드 분할 허용)는 내장값이며 ConfigMap `nopsy-placement-specs`(키 `products.yaml`, `devicesPerCard`·`deviceMemoryGib`·`allowCardSplit`·`dtypes` 목록)로 덮어쓴다. 지표는 operator `:9090/metrics`(`nopsy_placement_*`). 재배치(조각모음) 자동 요청은 기본 꺼져 있고 operator `NOPSY_DEFRAG=on`으로 켠다(대기 중인 모델이 같은 네임스페이스 `auto` 모델 이동으로 풀릴 때만, 새 카드에 먼저 띄운 뒤 옛 Pod 제거). 수동 이동은 대상 CR에 어노테이션 `nopsy.ai/placement-move: '{"revision":<현재+1>,"cards":["<sid>",...]}'`.
+
 ## 5. 가상 키 발급
 
 gateway는 `nopsy-gateway-keys` Secret의 `keys.yaml`(빈 목록 `[]`이 기본)을 파일 변경 시 핫 리로드한다.
@@ -123,6 +127,7 @@ kubectl kustomize deploy/k8s/base | kubeconform -strict -ignore-missing-schemas 
 
 - DRA 모드 NPU Operator 하에서 `ResourceClaimTemplate`(CEL `productName`·`pcieRoot` 제약) 스케줄링, RSMD·Kubelet PodResources(DRA `cdi_devices`) 해석.
 - `vllm-rbln` 서빙 인자·`lmcache-rbln` 환경변수(CPU/RDS)의 실제 동작, `--kv-transfer-config` 형식.
+- 자동 배치: 실제 `npu.rebellions.ai` 드라이버가 게시하는 `ResourceSlice`(`sid` 유일성·`capacity.memory`)와 CEL `sid in [...]` 할당, vLLM `/metrics` 이름, Warm-up 측정 스크립트(`curl`·`awk` 존재), `RBLN-CR13`·`RBLN-CA22` 실제 장치 메모리.
 - P/D 분리: EPP·routing sidecar 플래그·이미지, NIXL RoCE KV 전송, `InferencePool` 라우팅(1P1D 수동 스모크).
 - Rebel100(CR13) RoCE/RDS 경로, 실제 Cold Compile 시간과 PVC 용량 산정.
 - `ml-onnx` 가드레일·L3 시맨틱 캐시의 실모델 벤치마크.

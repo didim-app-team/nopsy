@@ -319,6 +319,82 @@ pub struct Disaggregation {
     pub router: Router,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PlacementMode {
+    /// 사람이 `npu.devicesPerReplica`·병렬화·`replicas`를 직접 지정(기본).
+    #[default]
+    Manual,
+    /// operator가 재고와 모델 프로파일로 배치를 고른다(M7).
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Objective {
+    /// 작은 그룹 × 많은 replica.
+    #[default]
+    Throughput,
+    /// 카드 안에서 끝나는 큰 그룹 우선.
+    Latency,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum WeightDtype {
+    #[default]
+    Fp16,
+    Bf16,
+    Int8,
+    Fp8,
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
+/// 배치 플래너 입력: HF id만으로는 크기를 알 수 없으므로 사용자가 선언한다.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProfile {
+    /// 파라미터 수(십억 단위).
+    pub params_b: f64,
+    #[serde(default)]
+    pub weight_dtype: WeightDtype,
+    /// 토큰당 KV 캐시 바이트(레이어 × 2 × KV 헤드 × 헤드 차원 × dtype 바이트).
+    pub kv_bytes_per_token: u64,
+    /// 동시에 `maxModelLen`까지 차 있다고 가정할 최소 시퀀스 수.
+    #[serde(default = "default_one_u32")]
+    pub min_concurrent_seqs: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Slo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_p95_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub itl_p95_ms: Option<u32>,
+}
+
+/// 자동 배치 설정(M7). `mode: auto`이면 `npu.devicesPerReplica`·`engine.parallelism`·`replicas`는 플래너가 정한다.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Placement {
+    #[serde(default)]
+    pub mode: PlacementMode,
+    #[serde(default)]
+    pub objective: Objective,
+    /// replica 상한(생략 시 `spec.replicas`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_replicas: Option<u32>,
+    /// `mode: auto`이면 필수.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ModelProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slo: Option<Slo>,
+}
+
 #[derive(CustomResource, Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[kube(
     group = "nopsy.ai",
@@ -348,6 +424,14 @@ pub struct NopsyModelSpec {
     pub resources: Resources,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disaggregation: Option<Disaggregation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<Placement>,
+}
+
+impl NopsyModelSpec {
+    pub fn is_auto(&self) -> bool {
+        self.placement.as_ref().is_some_and(|p| p.mode == PlacementMode::Auto)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -370,6 +454,77 @@ pub struct NopsyModelStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_spec_hash: Option<String>,
     /// 사람이 읽는 사유(검증 오류·Warm-up 실패 등).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub conditions: Vec<Condition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<PlacementStatus>,
+}
+
+/// 플래너가 고른 배치(한 번 정하면 재고가 변해도 spec 지문이 같은 동안 유지한다).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementChoice {
+    pub product: String,
+    pub group_size: u32,
+    pub replicas: u32,
+    pub spans_cards: bool,
+    /// 허용 카드(`sid`) 목록 — DRA claim 셀렉터로 고정된다.
+    pub cards: Vec<String>,
+    pub nodes: Vec<String>,
+    pub rationale: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementAttempt {
+    pub group_size: u32,
+    pub spans_cards: bool,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_ttft_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_itl_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementReport {
+    /// `Pass` | `Warn` | `Unknown`
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_usage_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preemptions: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_p95_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub itl_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct PlacementStatus {
+    /// 플래너 입력(제품·프로파일·엔진 등)의 지문. 바뀌면 재계획한다.
+    pub spec_key: String,
+    /// 재배치(이동) 리비전. 어노테이션 요청은 더 큰 리비전만 채택한다.
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<PlacementChoice>,
+    #[serde(default)]
+    pub attempts: Vec<PlacementAttempt>,
+    /// Warm-up이 실패한 그룹 크기(다음 후보 선택에서 제외).
+    #[serde(default)]
+    pub failed_sizes: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<PlacementReport>,
+    /// 재배치 롤아웃이 끝나기 전까지 `true`.
+    #[serde(default)]
+    pub moving: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default)]

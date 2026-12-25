@@ -1819,11 +1819,13 @@ dependencies = [
 name = "nopsy-operator"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "futures",
  "http",
  "k8s-openapi",
  "kube",
  "nopsy-common",
+ "prometheus",
  "schemars",
  "serde",
  "serde_json",

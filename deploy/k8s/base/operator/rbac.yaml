@@ -30,7 +30,15 @@ rules:
     verbs: [get, list, watch, create, update, patch]
   - apiGroups: [resource.k8s.io]
     resources: [resourceclaimtemplates]
-    verbs: [get, list, watch, create, update, patch]
+    verbs: [get, list, watch, create, update, patch, delete]
+  # 자동 배치(M7): 재고(ResourceSlice)와 할당(ResourceClaim) 읽기
+  - apiGroups: [resource.k8s.io]
+    resources: [resourceslices, resourceclaims]
+    verbs: [get, list, watch]
+  # 자동 배치(M7): 서빙 Pod의 vLLM /metrics를 API 서버 프록시로 읽기
+  - apiGroups: [""]
+    resources: [pods/proxy]
+    verbs: [get]
   # P/D 분리(spec.disaggregation): 라우터(EPP) 리소스. Role 부여 시 권한 상승 방지 규칙 때문에
   # 오퍼레이터도 EPP Role과 같은 권한(pods·inference*·events)을 가져야 한다.
   - apiGroups: [""]

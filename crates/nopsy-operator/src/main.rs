@@ -10,6 +10,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
                 .init();
             let client = kube::Client::try_default().await?;
+            let addr = std::env::var("NOPSY_OPERATOR_METRICS_ADDR").unwrap_or_else(|_| "0.0.0.0:9090".into());
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            tracing::info!(listen = %addr, "metrics listener started");
+            tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, nopsy_operator::metrics::global().router()).await {
+                    tracing::error!(error = %e, "metrics server stopped");
+                }
+            });
             tracing::info!("nopsy-operator started");
             nopsy_operator::controller::run(client).await;
         }
