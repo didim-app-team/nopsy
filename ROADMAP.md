@@ -22,6 +22,7 @@
 | **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 완료 (실 RoCE 1P1D 스모크 제외) |
 | **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | **완료** — 7.1~7.3 배치, 7.4 검증·성적표, 7.5 조각화 방지·재배치(실장비·실 DRA 스모크는 보류) |
 | **M8** | 관리 API(backend) + 관리 콘솔(frontend): 사용량·실시간 모니터링·NPU·모델 조회, 키·가상 모델·`NopsyModel`·배치 운영 설정 편집 | `crates/nopsy-admin`, `frontend/`, `deploy/k8s/base/admin/` | 계획 |
+| **M9** | RBLN Profiler 진단 세션: 격리 Pod, Profile 탭, `/start_profile`·추론·`/stop_profile`, 트레이스 다운로드 | `NopsyProfile`, `operator` 세션 조정, `admin`·`frontend` Profile | 계획 |
 
 ---
 
@@ -112,6 +113,30 @@
   - 8.1~8.4: `crates/nopsy-admin`(`axum` + `utoipa` OpenAPI 3.1 + `kube-rs` + Valkey)을 추가하고, 순수 카탈로그 검증 함수(`validate_catalog`)를 `nopsy-common`으로 추출해 `gateway`·`admin`이 공유한다. `operator`는 `nopsy-placement-specs`의 `defrag.yaml`이 있으면 `NOPSY_DEFRAG*` 환경변수보다 우선 적용한다. 기동 시점부터 5초 주기 `/metrics` 스크레이프와 `nopsy:events:circuit` Pub/Sub를 고정 용량 인메모리 `VecDeque`(30분 `360`슬롯 / 이벤트 `500`건)에 적재하며, 카운터 리셋 구간 제외·히스토그램 선형 보간(p50/p95)·`Last-Event-ID` SSE 이력 리플레이를 검증했다.
   - 8.5~8.6: `frontend/`(React 19 + Vite + TypeScript)는 `openapi-typescript` 생성 타입만 사용해 7개 화면과 `fetch` 스트림 기반 인증 SSE 리더를 구현했다(Vitest + Testing Library 및 Playwright Chromium E2E 통과). `deploy/k8s/base/admin/`(이름 한정 최소 `Role`, `replicas: 1`), 멀티스테이지 `Dockerfile`(`frontend/dist` 내장), CI(`frontend`·`kind`·`smoke`), 컨테이너 스모크(`admin` 콘솔 서빙 → Valkey 조회 → 키 발급 → `gateway` 핫 리로드 인증)까지 검증 완료.
 
+### M9. RBLN Profiler 진단 세션 (계획)
+목표: 운영자가 Profile 탭에서 모델 하나를 골라, 평소 서빙과 분리된 짧은 세션으로 RBLN 트레이스를 받아 관리자 PC의 Perfetto에서 분석한다. `NopsyModel` 생성 폼과 평소 서빙 스펙에는 profile 필드를 두지 않는다. `RBLN_PROFILER`는 프로세스 시작 전에만 읽히고, 녹화는 `POST /start_profile`부터 `POST /stop_profile`까지만 한다. 분석 파일은 `.pb`이다(`--profiler-config` torch 병합은 Rebel100 `vllm` 전용이라 기본 경로에서 쓰지 않는다).
+
+- **결정 사항**:
+  - 세션 정본은 `NopsyProfile` CR 하나다. 클러스터에 활성 세션은 하나만 둔다. `admin`은 이 CR만 쓰고, Pod·claim·볼륨은 `operator`가 만든다.
+  - 프로파일 Pod는 대상 모델과 같은 이미지·서빙 인자·컴파일 캐시 PVC·병렬화를 쓰고, `RBLN_PROFILER=1`과 `RBLN_PROFILER_DIR`(emptyDir)만 추가한다. Warm-up Job과 서빙 Deployment에는 이 환경변수를 넣지 않는다. Pod 라벨은 Service·카탈로그·InferencePool 선택자에 넣지 않는다. decode는 vLLM `8200`을 직접 호출한다.
+  - 배치는 여유 NPU가 있으면 전용 claim으로 올리고(`spare`), 없으면 해당 역할 Ready replica 하나를 줄인 뒤 그 카드로 올린다(`drain`). `drain`이고 남는 replica가 없으면 그 모델 서빙이 세션 동안 멈추므로, 시작 전에 모델 이름 확인을 받는다.
+  - 녹화 전 워밍업은 Profile 탭·`admin`이 담당한다. Ready 이후 측정 입력과 다른 대표 요청을 기본 4회 순차로 보내고, 모두 끝난 뒤에 `/start_profile`을 연다. 기본 모드는 그 사이 탭에서 입력한 태스크 요청 1회다. 요청은 `admin`이 프로파일 Pod로 직접 보내며 gateway·캐시를 거치지 않는다.
+  - `/stop_profile`이 반환된 뒤 rank별 `.pb`를 브라우저로 스트리밍한다. `admin`은 트레이스를 디스크에 보관하지 않는다. 다운로드 뒤 또는 세션 TTL(기본 30분)·탭 종료 시 Pod와 claim을 지우고, `drain`이면 서빙 replica를 되돌린다.
+  - P/D는 prefill과 decode를 한 세션에 하나씩 녹화한다. 부하가 걸린 동시 요청 녹화, Perfetto 내장 뷰어, torch chrometrace 병합은 이번 범위 밖이다.
+
+- **Step 9.1 계약·세션 CR**: `ARCHITECTURE.md`에 진단 세션 계약과 `NopsyProfile` 스키마·단계(`Pending`/`Preparing`/`Ready`/`Failed`), `admin` 쓰기 범위, 프로파일 Pod 비공개 진입을 반영한다. CRD와 `operator` 검증(대상 모델 `Ready`, 역할, 활성 세션 1개)을 추가한다.
+  - **Verify**: 잘못된 모델·역할·중복 세션이 거절되고, 정상 CR이 `Pending`으로 저장되는 단위 테스트.
+- **Step 9.2 격리 Pod 렌더·조정**: `operator`가 `spare`면 전용 Pod를, `drain`이면 서빙 replica를 하나 줄인 뒤 프로파일 Pod를 올린다. 서빙 인자는 기존 `args::serve_role`을 재사용하고 프로파일 환경·볼륨·읽기 전용 파일 사이드카만 더한다. 종료·TTL·실패 시 리소스를 회수하고 `drain` replica를 복구한다.
+  - **Verify**: 렌더 결과에 서빙 선택자 라벨·Warm-up 환경변수가 없고 `RBLN_PROFILER_DIR`가 사이드카와 공유됨, `spare`/`drain` 분기, 세션 삭제 후 replica 복구를 Mock API로 단언. 컴파일 캐시 PVC는 유지.
+- **Step 9.3 `admin` 세션 API**: `POST /profiles`로 세션을 열고, Ready 이후 워밍업 4회, `POST /profiles/{name}/capture`(본문은 태스크별 진단 요청)로 `/start_profile` → 요청 → `/stop_profile`, `GET /profiles/{name}/files`와 파일 스트리밍, `DELETE /profiles/{name}`을 추가한다. capture는 Ready가 아니거나 워밍업이 끝나기 전이면 거절한다. 감사 로그에는 모델·역할·결과만 남기고 프롬프트와 트레이스 본문은 넣지 않는다.
+  - **Verify**: Mock Pod에서 워밍업이 start보다 먼저 호출되고, 측정 요청이 한 번만 들어가며, stop 반환 전 파일 목록이 비어 있음, 다운로드가 스트리밍되고 서버 디스크에 파일이 남지 않음, 미인증 `401`.
+- **Step 9.4 Profile 탭**: 모델·역할 선택, `drain`으로 서빙이 멈출 때의 확인, 세션 상태, 태스크별 기본 입력(수정 가능), 워밍업 진행, 측정 응답, 파일 목록·다운로드, 세션 종료를 둔다. API 타입은 OpenAPI에서 생성한다.
+  - **Verify**: Vitest로 확인 문구 전 시작 버튼 비활성, 워밍업 완료 전 녹화 비활성, 다운로드 링크 표시. Playwright로 Mock admin 대상 세션 시작 → 입력 수정 → 녹화 → 다운로드 → 종료.
+- **Step 9.5 배포·CI**: CRD, `operator`·`admin` RBAC(세션 CR, 프로파일 Pod 조회, 사이드카 파일 읽기), `deploy/SETUP.md`에 세션 절차와 Perfetto 분석 위치를 추가한다. CI는 Mock `/start_profile`·`/stop_profile`과 가짜 `.pb`로 9.3 경로를 검증한다.
+  - **Verify**: `kustomize build`·`kubeconform` 통과, kind에서 세션 CR → Mock Pod Ready → capture → 파일 수신 → 세션 삭제 후 Pod 부재.
+
+- **범위 밖(M9)**: 동시 부하를 유지한 채 짧은 구간만 녹화하는 모드, 콘솔 안 Perfetto, `--profiler-config` torch 병합, 트레이스 장기 보관, 여러 세션 동시 실행.
+- **실장비 보류**: 실제 NPU에서 `.pb` 생성, ATOM `transformers` 온라인 `/start_profile`, 프로파일 준비만 했을 때의 처리량 변화는 Mock·kind 통과 후 실장비에서 확인한다(§3 항목 13).
 
 ---
 
@@ -154,3 +179,5 @@
    - 현재 PII 패턴은 ASCII 정규식뿐이라(`guardrail/patterns.rs`, DFA `unicode(false)`) 한글 문장 속 주민등록번호·전화번호·이메일·카드 등 정형 PII는 잡지만(UTF-8 경계·Hold-back 테스트 포함) **한글 이름·주소 같은 비정형 PII는 탐지·가명화하지 못한다**. ML 분류기(`guardrail_ml`)는 프롬프트 인젝션 전용이다.
    - 보류 사유: 정규식으로는 정확도가 나오지 않아 NER 계열 모델이 필요하고, 그러면 Hold-back 창(최대 일치 길이 `MAX_MATCH_LEN = 200`바이트, 유한성 계약)·스트리밍 청크 경계 처리·`fail_closed` 예산(ARCHITECTURE §1 계약 8)을 다시 설계해야 한다.
    - 착수 전 정할 것: 탐지 방식(NER 모델 vs 사전·규칙), 스트리밍 출력 경로 적용 범위, 지연 예산, 오탐 시 `REDACTED` 캐시 우회 영향, 한글 평가 데이터셋. 그때까지 한글 이름·주소가 들어갈 수 있는 워크로드에는 이 한계를 운영 문서·MARKETING에 과장 없이 명시한다.
+13. **RBLN Profiler 실장비 확인 (M9 이후, NPU 배포 시)**:
+   - 온라인 서빙에서 `RBLN_PROFILER=1`만으로 `/start_profile`·`/stop_profile`이 `vllm`·`transformers` 모두 `.pb`를 쓰는지, `RBLN_PROFILER_DIR`의 rank별 파일 이름, 준비만 하고 녹화하지 않을 때의 처리량 변화를 실장비에서 확인한다. 공식 온라인 예제는 `--model-impl vllm`과 `--profiler-config` 경로를 보여 주며, `transformers` 온라인 start/stop은 문서에 같은 예시가 없다.
