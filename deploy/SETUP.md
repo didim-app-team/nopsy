@@ -40,16 +40,16 @@ ONNX 가드레일·L3 시맨틱 캐시(`ml-onnx`)는 기본 이미지에 포함�
 kubectl label node <npu-node> nopsy.ai/npu-node=true       # telemetry DaemonSet 대상
 ```
 
-레지스트리·태그는 오버레이에서 치환한다.
+레지스트리·태그는 `overlays/prod`에서 치환한다. 현재 핀은 GHCR `ghcr.io/didim-app-team/nopsy-*:sha-f969ec5`다.
 
 ```yaml
 # overlays/prod/kustomization.yaml
 resources: [../../deploy/k8s/base]
 images:
-  - {name: nopsy-gateway,   newName: <registry>/nopsy-gateway,   newTag: <tag>}
-  - {name: nopsy-telemetry, newName: <registry>/nopsy-telemetry, newTag: <tag>}
-  - {name: nopsy-operator,  newName: <registry>/nopsy-operator,  newTag: <tag>}
-  - {name: nopsy-admin,     newName: <registry>/nopsy-admin,     newTag: <tag>}
+  - {name: nopsy-gateway,   newName: ghcr.io/didim-app-team/nopsy-gateway,   newTag: sha-f969ec5}
+  - {name: nopsy-telemetry, newName: ghcr.io/didim-app-team/nopsy-telemetry, newTag: sha-f969ec5}
+  - {name: nopsy-operator,  newName: ghcr.io/didim-app-team/nopsy-operator,  newTag: sha-f969ec5}
+  - {name: nopsy-admin,     newName: ghcr.io/didim-app-team/nopsy-admin,     newTag: sha-f969ec5}
 ```
 
 `nopsy-admin`은 기본 토큰 플레이스홀더 상태에서는 기동을 거부한다(fail-closed). 적용 직후(또는 오버레이 `secretGenerator`로) 관리자 Bearer 토큰의 SHA-256 해시를 주입한다.

@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources: [../../deploy/k8s/base]
+images:
+  - {name: nopsy-gateway,   newName: ghcr.io/didim-app-team/nopsy-gateway,   newTag: sha-f969ec5}
+  - {name: nopsy-telemetry, newName: ghcr.io/didim-app-team/nopsy-telemetry, newTag: sha-f969ec5}
+  - {name: nopsy-operator,  newName: ghcr.io/didim-app-team/nopsy-operator,  newTag: sha-f969ec5}
+  - {name: nopsy-admin,     newName: ghcr.io/didim-app-team/nopsy-admin,     newTag: sha-f969ec5}

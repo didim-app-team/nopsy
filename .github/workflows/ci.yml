@@ -87,7 +87,9 @@ jobs:
       - name: kustomize build + schema validation
         run: |
           kubectl kustomize deploy/k8s/base > /tmp/base.yaml
+          kubectl kustomize overlays/prod > /tmp/prod.yaml
           kubectl kustomize deploy/k8s/base/samples > /tmp/samples.yaml
+          test "$(grep -cE 'image: ghcr.io/didim-app-team/nopsy-(gateway|telemetry|operator|admin):sha-f969ec5$' /tmp/prod.yaml)" -eq 4
           # NopsyModel CRD 스키마는 아래 kind 서버 dry-run으로 검증한다.
           kubeconform -strict -ignore-missing-schemas -summary /tmp/base.yaml /tmp/samples.yaml
       - uses: helm/kind-action@v1
