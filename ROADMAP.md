@@ -140,7 +140,7 @@
 - **구현 결과·계획 대비 차이 (2026-12)**:
   - 파일 사이드카는 rank 디렉터리 아래 `.pb`까지 상대 경로로 나열한다. `admin` 다운로드 경로도 그 상대 경로를 받는다.
   - `auto` 모델은 `status.placement.selected`의 replica·그룹 크기로 확인 문구와 spare/drain을 판정한다.
-  - kind에는 NPU가 없어 프로파일 Pod Ready와 실제 `.pb` 생성은 보지 않는다. capture·파일 수신은 admin Mock과, Pod IP를 로컬 Mock으로 둔 admin kind 테스트로 확인한다. operator kind는 세션 CR → Pod 생성 → 삭제 후 Pod 부재와 컴파일 캐시 PVC 보존을 본다.
+  - kind에는 NPU가 없어 프로파일 Pod Ready와 실제 `.pb` 생성은 보지 않는다. capture·파일 수신은 admin Mock과, 스케줄되지 않는 Pod의 IP를 로컬 Mock으로 고정한 admin kind 테스트로 확인한다. kubelet이 스케줄된 Pod의 `podIP`를 덮어쓰기 때문이다. operator kind는 세션 CR → Pod 생성 → 삭제 후 Pod 부재와 컴파일 캐시 PVC 보존을 본다.
 
 ---
 

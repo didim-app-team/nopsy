@@ -322,13 +322,17 @@ async fn profile_capture_streams_trace_and_session_delete_removes_pod() {
         .unwrap();
 
     let pods: Api<Pod> = Api::namespaced(client.clone(), &ns);
+    // kubelet이 스케줄된 Pod의 podIP를 실제 값으로 되돌리므로, 스케줄되지 않는 Pod에 Mock 주소를 고정한다.
     pods.create(
         &PostParams::default(),
         &serde_json::from_value(json!({
             "apiVersion": "v1",
             "kind": "Pod",
             "metadata": {"name": "session-pod", "namespace": ns},
-            "spec": {"containers": [{"name": "pause", "image": "registry.k8s.io/pause:3.10"}]}
+            "spec": {
+                "nodeSelector": {"nopsy.ai/profile-mock": "true"},
+                "containers": [{"name": "pause", "image": "registry.k8s.io/pause:3.10"}]
+            }
         }))
         .unwrap(),
     )
@@ -341,6 +345,8 @@ async fn profile_capture_streams_trace_and_session_delete_removes_pod() {
     )
     .await
     .unwrap();
+    let patched = pods.get("session-pod").await.unwrap();
+    assert_eq!(patched.status.and_then(|s| s.pod_ip).as_deref(), Some("127.0.0.1"));
 
     let admin_token = "kind_admin_tok";
     let state = AdminState {
@@ -389,8 +395,8 @@ async fn profile_capture_streams_trace_and_session_delete_removes_pod() {
         }
     };
 
-    let (st, _) = call(Method::POST, "/api/admin/v1/profiles/session/warmup", None).await;
-    assert_eq!(st, StatusCode::OK);
+    let (st, body) = call(Method::POST, "/api/admin/v1/profiles/session/warmup", None).await;
+    assert_eq!(st, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let (st, body) = call(
         Method::POST,
         "/api/admin/v1/profiles/session/capture",
