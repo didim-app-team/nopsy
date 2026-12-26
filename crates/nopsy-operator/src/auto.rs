@@ -225,7 +225,10 @@ pub(crate) async fn reconcile_auto(
                 moving: pl.moving,
             }),
         ) {
-            Ok(r) => r,
+            Ok(mut r) => {
+                crate::profile::apply_drain(nm, &mut r);
+                r
+            }
             Err(errs) => {
                 let st = status_with(nm, Phase::Invalid, Some(errs.join("; ")), pl);
                 patch_status(client, &ns, &name, &st).await?;

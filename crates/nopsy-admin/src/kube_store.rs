@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret};
+use kube::api::{Patch, PatchParams};
 use kube::{
     Api, Client,
     api::{DeleteParams, ListParams, PostParams},
 };
 use nopsy_common::{ModelSpec, VirtualKey, VirtualModel, VirtualModelsFile};
 use nopsy_operator::crd::NopsyModel;
+use nopsy_operator::profile::NopsyProfile;
 
 use crate::error::AdminError;
 
@@ -176,6 +178,53 @@ impl KubeStore {
             .await
             .map(|l| l.items)
             .map_err(Self::map_kube_err)
+    }
+
+    pub async fn list_profiles(&self) -> Result<Vec<NopsyProfile>, AdminError> {
+        let api: Api<NopsyProfile> = Api::namespaced(self.client.clone(), &self.namespace);
+        Ok(api
+            .list(&ListParams::default())
+            .await
+            .map_err(Self::map_kube_err)?
+            .items)
+    }
+
+    pub async fn get_profile(&self, name: &str) -> Result<NopsyProfile, AdminError> {
+        let api: Api<NopsyProfile> = Api::namespaced(self.client.clone(), &self.namespace);
+        api.get(name).await.map_err(Self::map_kube_err)
+    }
+
+    pub async fn create_profile(&self, profile: &NopsyProfile) -> Result<NopsyProfile, AdminError> {
+        let api: Api<NopsyProfile> = Api::namespaced(self.client.clone(), &self.namespace);
+        api.create(&PostParams::default(), profile)
+            .await
+            .map_err(Self::map_kube_err)
+    }
+
+    pub async fn delete_profile(&self, name: &str) -> Result<(), AdminError> {
+        let api: Api<NopsyProfile> = Api::namespaced(self.client.clone(), &self.namespace);
+        api.delete(name, &DeleteParams::default())
+            .await
+            .map_err(Self::map_kube_err)?;
+        Ok(())
+    }
+
+    pub async fn annotate_profile(&self, name: &str, key: &str, value: &str) -> Result<(), AdminError> {
+        let api: Api<NopsyProfile> = Api::namespaced(self.client.clone(), &self.namespace);
+        let patch = serde_json::json!({ "metadata": { "annotations": { key: value } } });
+        api.patch(name, &PatchParams::default(), &Patch::Merge(&patch))
+            .await
+            .map_err(Self::map_kube_err)?;
+        Ok(())
+    }
+
+    pub async fn pod_ip(&self, name: &str) -> Result<String, AdminError> {
+        let api: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let pod = api.get(name).await.map_err(Self::map_kube_err)?;
+        pod.status
+            .and_then(|s| s.pod_ip)
+            .filter(|ip| !ip.is_empty())
+            .ok_or_else(|| AdminError::Unavailable(format!("pod {name} has no IP")))
     }
 
     pub async fn get_model(&self, name: &str) -> Result<NopsyModel, AdminError> {

@@ -11,7 +11,7 @@ metadata:
   namespace: nopsy-serving
 rules:
   - apiGroups: [nopsy.ai]
-    resources: [nopsymodels]
+    resources: [nopsymodels, nopsyprofiles]
     verbs: [get, list, create, update, patch, delete]
   - apiGroups: [""]
     resources: [configmaps]
@@ -31,7 +31,7 @@ rules:
     verbs: [get]
   - apiGroups: [""]
     resources: [pods]
-    verbs: [list]
+    verbs: [get, list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

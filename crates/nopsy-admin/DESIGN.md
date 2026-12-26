@@ -16,6 +16,7 @@
 | `models` | `NopsyModel` 목록·상태·카탈로그 조합 조회와 Step 8.3 가상 모델(`nopsy_common::validate_catalog`)·`NopsyModel`(`nopsy_operator::validate`) 검증 후 편집·수동 재배치 어노테이션 기록 |
 | `monitoring` | Step 8.4 Prometheus 텍스트 파서, 카운터 리셋 감지·히스토그램 버킷 선형 보간(p50/p95), `VecDeque` 고정 용량 링 버퍼(`30m`), 서킷 Pub/Sub 링 버퍼 + `broadcast` SSE 리플레이(`Last-Event-ID`) |
 | `ops` | Step 8.4 `gateway.yaml` 자격 증명 마스킹 조회, `nopsy-placement-specs`(`products.yaml`·`defrag.yaml`) 조회·검증·저장 |
+| `profiles` | M9 `NopsyProfile` 생성·삭제, Ready 이후 워밍업 4회, `/start_profile`·측정 요청·`/stop_profile`, `.pb` 목록·스트리밍. 트레이스는 디스크에 쓰지 않는다 |
 | `audit` | `AuditSink` — 변경 작업마다 `{timestamp, action, target_kind, target_name, result}` NDJSON 기록(시크릿·토큰·해시 미포함) |
 | `openapi` | `utoipa` OpenAPI 스키마 정의(`GET /api/admin/v1/openapi.json` 및 `nopsy-admin openapi` 서브커맨드) |
 | `spa` | `static_dir` 정적 에셋 서빙(경로 탈출 차단) 및 비-API 경로 SPA `index.html` 폴백 |

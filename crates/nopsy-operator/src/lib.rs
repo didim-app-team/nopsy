@@ -12,6 +12,8 @@ pub mod metrics;
 pub mod placement;
 pub mod plan;
 pub mod planner;
+pub mod profile;
+pub mod profile_controller;
 pub mod render;
 pub mod router;
 pub mod validate;

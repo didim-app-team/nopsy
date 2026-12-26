@@ -22,7 +22,7 @@
 | **M6** | Rebel100 P/D 분리 서빙 (llm-d `InferencePool` 위임) | `nopsy-operator` P/D 렌더링, `gateway` 풀 엔드포인트 연동 | 완료 (실 RoCE 1P1D 스모크 제외) |
 | **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | **완료** — 7.1~7.3 배치, 7.4 검증·성적표, 7.5 조각화 방지·재배치(실장비·실 DRA 스모크는 보류) |
 | **M8** | 관리 API(backend) + 관리 콘솔(frontend): 사용량·실시간 모니터링·NPU·모델 조회, 키·가상 모델·`NopsyModel`·배치 운영 설정 편집 | `crates/nopsy-admin`, `frontend/`, `deploy/k8s/base/admin/` | 계획 |
-| **M9** | RBLN Profiler 진단 세션: 격리 Pod, Profile 탭, `/start_profile`·추론·`/stop_profile`, 트레이스 다운로드 | `NopsyProfile`, `operator` 세션 조정, `admin`·`frontend` Profile | 계획 |
+| **M9** | RBLN Profiler 진단 세션: 격리 Pod, Profile 탭, `/start_profile`·추론·`/stop_profile`, 트레이스 다운로드 | `NopsyProfile`, `operator` 세션 조정, `admin`·`frontend` Profile | 완료 (실 NPU `.pb`·transformers 온라인 start/stop은 보류) |
 
 ---
 
@@ -113,7 +113,7 @@
   - 8.1~8.4: `crates/nopsy-admin`(`axum` + `utoipa` OpenAPI 3.1 + `kube-rs` + Valkey)을 추가하고, 순수 카탈로그 검증 함수(`validate_catalog`)를 `nopsy-common`으로 추출해 `gateway`·`admin`이 공유한다. `operator`는 `nopsy-placement-specs`의 `defrag.yaml`이 있으면 `NOPSY_DEFRAG*` 환경변수보다 우선 적용한다. 기동 시점부터 5초 주기 `/metrics` 스크레이프와 `nopsy:events:circuit` Pub/Sub를 고정 용량 인메모리 `VecDeque`(30분 `360`슬롯 / 이벤트 `500`건)에 적재하며, 카운터 리셋 구간 제외·히스토그램 선형 보간(p50/p95)·`Last-Event-ID` SSE 이력 리플레이를 검증했다.
   - 8.5~8.6: `frontend/`(React 19 + Vite + TypeScript)는 `openapi-typescript` 생성 타입만 사용해 7개 화면과 `fetch` 스트림 기반 인증 SSE 리더를 구현했다(Vitest + Testing Library 및 Playwright Chromium E2E 통과). `deploy/k8s/base/admin/`(이름 한정 최소 `Role`, `replicas: 1`), 멀티스테이지 `Dockerfile`(`frontend/dist` 내장), CI(`frontend`·`kind`·`smoke`), 컨테이너 스모크(`admin` 콘솔 서빙 → Valkey 조회 → 키 발급 → `gateway` 핫 리로드 인증)까지 검증 완료.
 
-### M9. RBLN Profiler 진단 세션 (계획)
+### M9. RBLN Profiler 진단 세션 (완료)
 목표: 운영자가 Profile 탭에서 모델 하나를 골라, 평소 서빙과 분리된 짧은 세션으로 RBLN 트레이스를 받아 관리자 PC의 Perfetto에서 분석한다. `NopsyModel` 생성 폼과 평소 서빙 스펙에는 profile 필드를 두지 않는다. `RBLN_PROFILER`는 프로세스 시작 전에만 읽히고, 녹화는 `POST /start_profile`부터 `POST /stop_profile`까지만 한다. 분석 파일은 `.pb`이다(`--profiler-config` torch 병합은 Rebel100 `vllm` 전용이라 기본 경로에서 쓰지 않는다).
 
 - **결정 사항**:
@@ -137,6 +137,10 @@
 
 - **범위 밖(M9)**: 동시 부하를 유지한 채 짧은 구간만 녹화하는 모드, 콘솔 안 Perfetto, `--profiler-config` torch 병합, 트레이스 장기 보관, 여러 세션 동시 실행.
 - **실장비 보류**: 실제 NPU에서 `.pb` 생성, ATOM `transformers` 온라인 `/start_profile`, 프로파일 준비만 했을 때의 처리량 변화는 Mock·kind 통과 후 실장비에서 확인한다(§3 항목 13).
+- **구현 결과·계획 대비 차이 (2026-12)**:
+  - 파일 사이드카는 rank 디렉터리 아래 `.pb`까지 상대 경로로 나열한다. `admin` 다운로드 경로도 그 상대 경로를 받는다.
+  - `auto` 모델은 `status.placement.selected`의 replica·그룹 크기로 확인 문구와 spare/drain을 판정한다.
+  - kind에는 NPU가 없어 프로파일 Pod Ready와 실제 `.pb` 생성은 보지 않는다. capture·파일 수신은 admin Mock과, Pod IP를 로컬 Mock으로 둔 admin kind 테스트로 확인한다. operator kind는 세션 CR → Pod 생성 → 삭제 후 Pod 부재와 컴파일 캐시 PVC 보존을 본다.
 
 ---
 

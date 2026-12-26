@@ -212,7 +212,10 @@ async fn reconcile_inner(
     let ns = nm.namespace().ok_or(Error::NoNamespace)?;
     let name = nm.name_any();
     let rendered = match render(nm) {
-        Ok(r) => r,
+        Ok(mut r) => {
+            crate::profile::apply_drain(nm, &mut r);
+            r
+        }
         Err(errs) => {
             let st = NopsyModelStatus {
                 phase: Phase::Invalid,
@@ -287,6 +290,8 @@ fn on_error(_nm: Arc<NopsyModel>, err: &Error, _c: Arc<Client>) -> Action {
 pub async fn run(client: Client) {
     let crs: Api<NopsyModel> = Api::all(client.clone());
     let cfg = watcher::Config::default();
+    let profile_client = client.clone();
+    tokio::spawn(async move { crate::profile_controller::run(profile_client).await });
     kube::runtime::Controller::new(crs, cfg.clone())
         .owns(Api::<Deployment>::all(client.clone()), cfg.clone())
         .owns(Api::<Job>::all(client.clone()), cfg)

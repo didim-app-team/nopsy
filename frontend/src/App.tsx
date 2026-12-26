@@ -13,6 +13,7 @@ import { KeysView } from "./views/KeysView";
 import { ModelsView } from "./views/ModelsView";
 import { MonitoringView } from "./views/MonitoringView";
 import { OpsView } from "./views/OpsView";
+import { ProfileView } from "./views/ProfileView";
 import { OverviewView } from "./views/OverviewView";
 import { UsageView } from "./views/UsageView";
 import { VirtualModelsView } from "./views/VirtualModelsView";
@@ -25,6 +26,7 @@ type TabId =
   | "keys"
   | "virtual-models"
   | "models"
+  | "profile"
   | "ops";
 
 const TABS: { id: TabId; label: string }[] = [
@@ -34,6 +36,7 @@ const TABS: { id: TabId; label: string }[] = [
   { id: "keys", label: "키" },
   { id: "virtual-models", label: "가상 모델" },
   { id: "models", label: "모델" },
+  { id: "profile", label: "Profile" },
   { id: "ops", label: "운영 설정" },
 ];
 
@@ -222,6 +225,7 @@ export function App() {
         {tab === "keys" && <KeysView />}
         {tab === "virtual-models" && <VirtualModelsView />}
         {tab === "models" && <ModelsView />}
+        {tab === "profile" && <ProfileView />}
         {tab === "ops" && <OpsView />}
       </main>
     </div>

@@ -8,16 +8,17 @@
 
 1. **단일 추론 런타임 및 명시적 `--model-impl` 원칙**: 모든 Rebellions NPU 추론 워크로드(`chat`, `embedding`, `rerank`, `audio_transcription`)는 `vllm-rbln`(`v0.12.1+`)으로만 서빙한다. `vllm-rbln` 레시피가 없는 `optimum-rbln`·PyTorch·Triton 전용 모델(CV, Diffusers, `ColPali`/`ColQwen2`, `BGE-M3` sparse/multi-vector 등)은 Nopsy 범위 밖이다. `vllm-rbln`의 `--model-impl auto`는 upstream과 달리 `transformers`를 우선 선택하므로 서빙 설정에서 `auto`를 금지하고 명시 지정한다 — `ATOM`(`RBLN-CA22`, `RBLN-CA25`)은 `--model-impl transformers`(`optimum`, 단일 프로세스 RSD 분할)만 사용하며, `Rebel100`(`RBLN-CR13`)은 지원 아키텍처에 `--model-impl vllm`(`torch.compile`)을 쓰되 Pooling(`--runner pooling` 임베딩·리랭커)·Whisper(`vllm-rbln[audio]`)·LoRA·`optimum` 전용 모델(`EXAONE-3.5/4.5`, `Qwen2.5/3-VL` 등)에는 `--model-impl transformers`를 사용한다. `SGLang`·`Ollama` 엔진은 별도로 구동하지 않으며 클라이언트 프로토콜 호환성은 `gateway` 계층에서만 제공한다.
 2. **Cold Compile 회피 계약**: 컴파일 캐시 키 계산과 재사용 판정은 `vllm-rbln`(`VLLM_CACHE_ROOT`)에 위임하고 Nopsy는 별도 해시·매니페스트를 두지 않는다. 대신 `operator`는 서빙 Deployment를 선행 Warm-up `Job`이 동일 이미지·동일 서빙 옵션으로 공유 캐시 볼륨(RWX PVC)을 채운 뒤에만 스케일아웃한다(§3.6, §3.10).
-3. **단일 진입점 및 Zero-Trust 경계**: 외부·내부 클라이언트는 `vllm-rbln` Pod를 직접 호출할 수 없으며 반드시 `gateway`를 경유한다. 유효한 `VirtualKey` 인증, 테넌트별 토큰·동시성 쿼터 승인, 입력 가드레일 통과 없이는 업스트림 추론 요청을 전송하지 않는다.
+3. **단일 진입점 및 Zero-Trust 경계**: 외부·내부 클라이언트는 `vllm-rbln` Pod를 직접 호출할 수 없으며 반드시 `gateway`를 경유한다. 유효한 `VirtualKey` 인증, 테넌트별 토큰·동시성 쿼터 승인, 입력 가드레일 통과 없이는 업스트림 추론 요청을 전송하지 않는다. 예외는 진단 세션뿐이다. `admin`은 admin 토큰으로 인증된 요청에 한해, Service·카탈로그·InferencePool에 올라가지 않은 프로파일 Pod의 vLLM 포트와 파일 사이드카만 직접 호출한다(§1.13). `/start_profile`·`/stop_profile`은 `gateway`가 전달하지 않는다.
 4. **스트리밍 안전성 및 PII 비노출 계약**: 입출력 가드레일은 SSE/NDJSON 청크 경계에 걸친 민감 문자열이 부분 유출되지 않도록 UTF-8 문자 경계를 보존하는 DFA Hold-back 버퍼링을 강제한다. Round-trip PII는 요청 단위 임시 키 기반 `HMAC-SHA256` Vault로 가명화하여 업스트림 모델에 원문이 전달되지 않게 하고 응답 스트림에서만 복원하며, **입출력 가드레일에서 PII 가명화 또는 마스킹(`REDACTED`)이 1건이라도 발생한 요청·응답은 모든 캐시 계층을 강제 우회(`BYPASS`)**한다. 감사 로그(`AuditRecord`)에는 프롬프트·응답 원문 및 API 시크릿을 절대 기록하지 않는다.
 5. **테넌트·컨텍스트 격리 및 보수적 캐싱**: L1(`moka`), L2(`Valkey`), L3(`VectorStore`, 구현체 미정)의 모든 캐시 조회·저장은 `(tenant_id, model_alias, system_prompt_hash, tools_schema_hash, guard_policy_version)` 네임스페이스로 엄격히 격리한다. L3 시맨틱 캐시는 텍스트 전용 싱글턴 `chat` 질의에만 허용하고, 텍스트 전용 `embedding`은 L1·L2 Exact 캐시만 허용하며, `rerank`·`audio_transcription` 및 이미지·오디오가 포함된 요청은 캐시하지 않는다(§3.3, §3.9). `chat` 스트림은 정상 종료(`finish_reason == "stop"`)되지 않았거나 크기 상한을 초과하면 캐시에 저장하지 않는다.
 6. **엔드포인트 단위 하드웨어 서킷브레이킹**: `telemetry`는 Kubelet 디바이스 할당 정보와 `RSMD` 상태를 결합해 **서빙 엔드포인트(Pod) 단위**로 상태를 판정한다. 할당된 카드 중 하나라도 `P6`/`P10`(Thermal Throttling)이거나 하트비트가 지연(`> 15s`)되면 가중치를 감쇠(`DEGRADED`)하고, `P12`(System Abort/Hang)·`rbln_npu_health == 1`·`status == fault|not_found`·`TDR_EVENT`/`CP_EVENT`/`RSD_HARD_RESET` 발생 또는 하트비트 만료(`> 30s`) 시 가중치를 `0`으로 차단(`CIRCUIT_OPEN`)하며, 모든 할당 카드가 정상 상태(`P2`/`P4`/`P14` 및 `ready|busy`, `rbln_npu_health == 0`)로 연속 복구된 뒤에만 트래픽을 재개한다.
 7. **2단계 라우팅 계약**: 라우팅은 **모델 선택(`ModelRouter`) → 엔드포인트 선택(`EndpointRouter`)** 순서로만 수행한다. `ModelRouter`는 요청 본문을 수정하지 않고 설정된 규칙과 폴백 체인으로 실제 모델을 결정한다. 모델 간 폴백은 클라이언트에 첫 바이트를 보내기 전에만 허용하며 스트리밍 도중에는 전환하지 않는다. 폴백 대상(1순위가 아닌 모델)이 생성한 응답은 캐시에 저장하지 않는다.
 8. **비동기 런타임 논블로킹 규칙**: `gateway`의 `tokio` I/O 워커 스레드에서는 CPU 집약 작업(ONNX 추론, 토크나이징, 대용량 해싱, 이미지 헤더 디코딩)이나 블로킹 호출을 직접 수행하지 않으며 유한 크기(bounded) 전용 실행 풀로 격리한다. 실행 풀 포화 또는 타임아웃 시 스테이지별 명시적 정책(보안 필터 기본값 `fail_closed`)을 따른다.
 9. **태스크·모달리티 경계 및 미디어 비신뢰 원칙**: 모든 등록 모델과 가상 모델은 단일 `task`(`chat` | `embedding` | `rerank` | `audio_transcription`)와 허용 입력 `modalities`(`text`, `image`, `audio`)를 선언하며, 엔드포인트 태스크 불일치나 미허용 모달리티 입력은 업스트림 호출 전에 `400`으로 거절한다. 이미지 입력(`image_url`)은 SSRF 방지를 위해 인라인 `data:` URI와 명시적 허용 호스트(`allowed_image_hosts`)만 통과시키고 사설·메타데이터 IP 대역 연결을 차단한다(§3.9).
-10. **서빙 리소스 단일 소유권 계약**: `vllm-rbln` 서빙 워크로드는 `NopsyModel` CR로만 선언하며, `operator`가 그 하위 리소스(DRA `ResourceClaimTemplate`, Warm-up `Job`, `Deployment`, `Service`, 컴파일 캐시 PVC, 모델 카탈로그 `ConfigMap`)의 유일한 생성·변경 주체다. NPU 제품과 `--model-impl`·장치 수·병렬화 조합이 `vllm-rbln` 제약(§1.1, §3.10)을 어기는 CR은 리소스를 만들기 전에 거절하고 `status`에 사유를 기록한다.
+10. **서빙 리소스 단일 소유권 계약**: `vllm-rbln` 서빙 워크로드는 `NopsyModel` CR로만 선언하며, `operator`가 그 하위 리소스(DRA `ResourceClaimTemplate`, Warm-up `Job`, `Deployment`, `Service`, 컴파일 캐시 PVC, 모델 카탈로그 `ConfigMap`)의 유일한 생성·변경 주체다. 진단 세션 `NopsyProfile`의 프로파일 Pod·claim도 `operator`만 만든다(§1.13). NPU 제품과 `--model-impl`·장치 수·병렬화 조합이 `vllm-rbln` 제약(§1.1, §3.10)을 어기는 CR은 리소스를 만들기 전에 거절하고 `status`에 사유를 기록한다.
 11. **재고 기반·카드 경계 정렬 배치 계약 (M7)**: 자동 배치(`spec.placement.mode: auto`)는 추측이 아니라 클러스터가 게시한 가속기 재고(DRA `ResourceSlice`)와 제품 사양표에만 근거한다. 하나의 RSD 그룹(텐서 병렬 단위)은 같은 카드 안에서 끝나는 배치를 우선하고, 카드를 넘어야 할 때도 노드 경계는 넘지 않는다. 카드 식별 정보를 얻을 수 없으면 카드 정렬을 가정하지 않고 사유를 `status`에 남긴다. 컴파일 전 메모리 적합 판정은 근사치이므로 최종 판정은 Warm-up `Job` 성공 여부로 하며, 수동 지정(`manual`)은 언제나 우선한다. 배치는 계획으로 끝나지 않고 실제 할당·실측과 대조해 `status.placement`에 기록하며(판정은 사용률이 아니라 지연 SLO 준수·KV 한계 근접/선점·Warm-up 측정 대비 열화이며, `tok/s/W` 판정은 RSMD 전력 연동 후속), 재배치(조각모음)는 새 위치가 Ready가 된 뒤에만 기존 Pod를 비우고 모델별 최소 가용 replica를 지킨다.
-12. **관리 평면 비소유 편집 계약 (M8)**: `admin`은 자체 저장소를 두지 않고 기존 정본(키 `Secret`의 `keys.yaml`, `nopsy-routing` `ConfigMap`, `nopsy-placement-specs` `ConfigMap`, `NopsyModel` CR과 그 재배치 어노테이션)만 쓰며, 실제 반영은 `gateway` 핫 리로드와 `operator` 조정에 맡긴다. `admin`은 §1.10의 하위 리소스를 만들거나 고치지 않는다. 모든 쓰기는 소비자(`gateway`·`operator`)와 같은 검증 함수를 통과해야 하며 실패 시 쓰지 않는다. `VirtualKey` 시크릿은 발급 응답에서 한 번만 원문을 돌려주고 이후 어디에도(API 응답·로그·감사 기록) 원문·해시를 노출하지 않는다. `admin` 리스너는 공개 인그레스에 두지 않으며(ClusterIP 전용, §1.3) admin 토큰 없이는 조회도 거절한다. 모니터링은 외부 TSDB·디스크 영속 저장소를 두지 않고 `admin` 프로세스 내 **유한 크기 인메모리 링 버퍼**(기본 최근 `30m`, 이벤트 건수 상한 포함)에만 기동 시점부터 상시 수집·보관한다(`admin`은 단일 레플리카로 운용하며 재시작 시 버퍼는 초기화된다; 새 지표 계약을 만들지 않고 §3.5·§3.8·§3.10 지표를 그대로 쓴다).
+12. **관리 평면 비소유 편집 계약 (M8)**: `admin`은 자체 저장소를 두지 않고 기존 정본(키 `Secret`의 `keys.yaml`, `nopsy-routing` `ConfigMap`, `nopsy-placement-specs` `ConfigMap`, `NopsyModel` CR과 그 재배치 어노테이션, `NopsyProfile` CR과 그 워밍업 어노테이션)만 쓰며, 실제 반영은 `gateway` 핫 리로드와 `operator` 조정에 맡긴다. `admin`은 §1.10의 하위 리소스를 만들거나 고치지 않는다. 모든 쓰기는 소비자(`gateway`·`operator`)와 같은 검증 함수를 통과해야 하며 실패 시 쓰지 않는다. `VirtualKey` 시크릿은 발급 응답에서 한 번만 원문을 돌려주고 이후 어디에도(API 응답·로그·감사 기록) 원문·해시를 노출하지 않는다. `admin` 리스너는 공개 인그레스에 두지 않으며(ClusterIP 전용, §1.3) admin 토큰 없이는 조회도 거절한다. 모니터링은 외부 TSDB·디스크 영속 저장소를 두지 않고 `admin` 프로세스 내 **유한 크기 인메모리 링 버퍼**(기본 최근 `30m`, 이벤트 건수 상한 포함)에만 기동 시점부터 상시 수집·보관한다(`admin`은 단일 레플리카로 운용하며 재시작 시 버퍼는 초기화된다; 새 지표 계약을 만들지 않고 §3.5·§3.8·§3.10 지표를 그대로 쓴다). 프로파일 트레이스도 `admin` 디스크에 두지 않고 응답으로 바로 스트리밍한다.
+13. **RBLN Profiler 진단 세션 계약 (M9)**: 평소 서빙 `NopsyModel`에는 profile 필드를 두지 않는다. 진단은 `NopsyProfile` 세션 하나로만 열며, 클러스터의 활성 세션은 하나다. 프로파일 Pod는 대상 모델과 같은 이미지·서빙 인자·컴파일 캐시·병렬화를 쓰고 시작 전에 `RBLN_PROFILER=1`과 `RBLN_PROFILER_DIR`만 추가한다. Warm-up Job과 서빙 Deployment에는 이 값을 넣지 않는다. 녹화는 Ready 이후 측정과 다른 워밍업이 끝난 뒤 `POST /start_profile`부터 `POST /stop_profile`까지이며, 결과 `.pb`는 `stop`이 반환된 뒤에만 받는다. 세션이 끝나면 Pod와 claim을 지우고, replica를 줄였으면 되돌린다. 기본 TTL은 30분이다.
 
 ---
 
@@ -31,10 +32,10 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 | `proto` | `crates/nopsy-proto/` | Rust (`tonic`, `prost`) | 벤더링된 `rbln_services.proto` 스키마 및 gRPC 생성 코드 버전 관리 |
 | `gateway` | `crates/nopsy-gateway/` | Rust (`axum`, `hyper`, `tokio`) | OpenAI·Cohere Rerank·Ollama 호환 인그레스, `VirtualKey` 인증·쿼터·일 단위 사용량 집계·Prometheus 메트릭, 멀티모달 검증 및 2단계 스트리밍 가드레일, 3계층 캐시(L1/L2/L3), 규칙 기반 모델 라우팅·폴백, Prefix-Affinity & 헬스 인식 엔드포인트 라우팅 |
 | `telemetry` | `crates/nopsy-telemetry/` | Rust (`tonic`, OTel) | 노드별 `RSMD` gRPC 및 Kubelet `PodResourcesLister` 수집, Pod별 NPU 상태 스냅샷을 `Valkey`로 발행, Prometheus/OTLP 메트릭 익스포트 |
-| `operator` | `crates/nopsy-operator/` | Rust (`kube-rs`, `k8s-openapi`) | `NopsyModel` CRD 정의·검증, NPU 제품별 서빙 인자·DRA claim 매핑, Warm-up `Job` → `Deployment` 순서 제어, 모델 카탈로그 `ConfigMap` 생성, (M6) llm-d 기반 P/D 풀 렌더링 |
-| `admin` (M8) | `crates/nopsy-admin/` | Rust (`axum`, `kube-rs`) | 관리 API: 사용량·키·NPU·모델 조회, 키 `Secret`·`nopsy-routing`·`NopsyModel` 편집(§1.12, §3.11), 콘솔 정적 파일 서빙 |
-| `console` (M8) | `frontend/` | TypeScript (React, Vite) | 관리 콘솔 SPA. `admin` API만 호출하며 빌드 산출물은 `admin` 이미지에 포함 |
-| `deploy` | `deploy/k8s/base/` | Kustomize (K8s) | `NopsyModel` CRD·`operator`·`gateway`·`telemetry`·`Valkey` 매니페스트와 태스크별 `NopsyModel` 샘플(LLM·VLM·Pooling·Whisper). 하부 클러스터·드라이버·NPU Operator(DRA)는 Rebellions `RCNS`가 제공하며 Nopsy 범위 밖이다. |
+| `operator` | `crates/nopsy-operator/` | Rust (`kube-rs`, `k8s-openapi`) | `NopsyModel`·`NopsyProfile` CRD 정의·검증, NPU 제품별 서빙 인자·DRA claim 매핑, Warm-up `Job` → `Deployment` 순서 제어, 모델 카탈로그 `ConfigMap` 생성, (M6) llm-d 기반 P/D 풀 렌더링, (M9) 진단 세션 Pod |
+| `admin` (M8) | `crates/nopsy-admin/` | Rust (`axum`, `kube-rs`) | 관리 API: 사용량·키·NPU·모델 조회, 키 `Secret`·`nopsy-routing`·`NopsyModel`·`NopsyProfile` 편집(§1.12, §3.11), 프로파일 Pod 진단 호출·트레이스 스트리밍(§1.13), 콘솔 정적 파일 서빙 |
+| `console` (M8) | `frontend/` | TypeScript (React, Vite) | 관리 콘솔 SPA. `admin` API만 호출하며 빌드 산출물은 `admin` 이미지에 포함. Profile 탭이 진단 세션을 연다 |
+| `deploy` | `deploy/k8s/base/` | Kustomize (K8s) | `NopsyModel`·`NopsyProfile` CRD·`operator`·`gateway`·`telemetry`·`Valkey` 매니페스트와 태스크별 `NopsyModel` 샘플(LLM·VLM·Pooling·Whisper). 하부 클러스터·드라이버·NPU Operator(DRA)는 Rebellions `RCNS`가 제공하며 Nopsy 범위 밖이다. |
 
 ---
 
@@ -440,6 +441,36 @@ status:
   - `POST /models`, `PUT /models/{name}`, `DELETE /models/{name}` — `NopsyModel` CR(§3.10 검증 통과 시에만). `DELETE`와 `replicas: 0`은 본문 `{"confirm": "<name>"}` 필수.
   - `POST /models/{name}/move` `{"cards": ["<sid>", ...]}` — `nopsy.ai/placement-move` 어노테이션을 `revision = status.placement.revision + 1`로 쓴다(채택 여부는 operator가 판정, §3.10).
   - `PUT /placement/specs` — `nopsy-placement-specs`의 `products.yaml`(operator 사양표 파서 통과 시에만). `PUT /placement/defrag` `{"enabled", "maxMoves", "minAvailable"}` — 같은 `ConfigMap`의 `defrag.yaml`. operator는 `defrag.yaml`이 있으면 환경변수 `NOPSY_DEFRAG*`보다 우선한다.
+  - `GET /profiles`, `POST /profiles`, `GET /profiles/{name}`, `DELETE /profiles/{name}` — `NopsyProfile`(§3.12). 역할 replica가 1이면 `confirm`이 모델 CR 이름과 같아야 한다.
+  - `POST /profiles/{name}/warmup` — Ready 이후 측정과 다른 대표 요청 4회. 끝나면 어노테이션 `nopsy.ai/profile-warmup`을 쓴다.
+  - `POST /profiles/{name}/capture` — 워밍업이 끝난 Ready 세션에서 `/start_profile` → 본문의 태스크 요청 1회 → `/stop_profile`. 응답에 측정 결과를 넣는다.
+  - `GET /profiles/{name}/files`, `GET /profiles/{name}/files/{file}` — `stop` 이후 rank별 `.pb` 목록과 스트리밍. 파일 이름은 `*.pb`만 허용한다.
 - **오류 형식**: `{"error": {"code": "<validation_failed|conflict|not_found|unauthorized>", "message": "...", "details": [...]}}`. 검증 실패 `details`는 소비자 검증 함수의 사유를 그대로 싣는다.
 - **변경 감사**: 쓰기마다 NDJSON 한 줄 `{timestamp, action, target_kind, target_name, result}`을 stdout으로 남긴다(시크릿·토큰·해시 미포함).
-- **RBAC (`ServiceAccount: nopsy-admin`)**: `nopsy.ai` `nopsymodels` CRUD, `nopsy-routing`·`nopsy-placement-specs` `ConfigMap`과 키 `Secret`의 `get`·`update`(이름 한정 `resourceNames`), `nopsy-admin-token` `get`, 스크레이프 대상 발견용 `pods` `list`(`nopsy-serving` 한정). 그 외 리소스 쓰기 권한은 없다(§1.10·§1.12).
+- **RBAC (`ServiceAccount: nopsy-admin`)**: `nopsy.ai` `nopsymodels`·`nopsyprofiles` CRUD, `nopsy-routing`·`nopsy-placement-specs` `ConfigMap`과 키 `Secret`의 `get`·`update`(이름 한정 `resourceNames`), `nopsy-admin-token` `get`, 스크레이프 대상 발견용 `pods` `list`와 프로파일 Pod `get`(`nopsy-serving` 한정). 프로파일 Pod vLLM·파일 사이드카 호출은 Pod IP로 하며, 그 외 리소스 쓰기 권한은 없다(§1.10·§1.12·§1.13).
+
+### 3.12 `NopsyProfile` 진단 세션 (M9)
+
+```yaml
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyProfile
+metadata:
+  name: session
+  annotations:
+    nopsy.ai/profile-warmup: "4"    # admin이 워밍업 성공 후 기록. 없으면 capture 거절
+spec:
+  model: exaone-3-5-32b             # NopsyModel 이름
+  role: agg                         # agg | prefill | decode
+  ttlSeconds: 1800
+status:
+  phase: Ready                      # Pending | Preparing | Ready | Failed
+  mode: spare                       # spare | drain
+  pod: session-pod
+  vllmPort: 8000                    # decode는 8200
+  filePort: 8081
+  message: null
+```
+
+- `operator`는 대상 모델이 `Ready`이고 역할이 맞을 때만 Pod를 만든다. 여유 NPU가 `devicesPerReplica` 이상이면 `spare`, 아니면 해당 역할 서빙 replica를 하나 줄이는 `drain`이다. `drain` 표시는 모델 어노테이션 `nopsy.ai/profile-drain: <role>`이며, 서빙 렌더는 그 역할 Deployment replica만 하나 줄인다. `NopsyModel.spec.replicas`는 바꾸지 않는다.
+- 프로파일 Pod 라벨은 `nopsy.ai/profile=<session>`과 `nopsy.ai/role=profile`만 쓰고 `nopsy.ai/model`은 붙이지 않는다. 컴파일 캐시 PVC `<model>-compile-cache`를 마운트한다. 파일 사이드카는 `RBLN_PROFILER_DIR`를 읽기 전용으로 열고 `filePort`에서 `*.pb`만 제공한다.
+- 세션 삭제·TTL 만료 시 `operator`가 Pod·claim을 지우고 drain 어노테이션을 제거한다. 모델 조정은 원래 replica로 되돌린다.

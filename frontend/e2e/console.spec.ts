@@ -34,6 +34,24 @@ test("login -> immediate 30m chart -> issue key -> model delete confirmation -> 
   await expect(dialog).toBeHidden();
   await expect(page.getByTestId("keys-table")).toContainText("vk_e2e");
 
+  // Profile: 모델이 남아 있을 때 세션 시작 → 녹화 → 다운로드 → 종료
+  await page.getByRole("button", { name: "Profile" }).click();
+  await expect(page.getByRole("button", { name: "세션 시작" })).toBeDisabled();
+  await page.getByLabel("모델명 확인").fill("exaone");
+  await page.getByRole("button", { name: "세션 시작" }).click();
+  await expect(page.getByTestId("profile-phase")).toContainText("Ready");
+  await page.getByLabel("측정 요청").fill('{"model":"exaone-3.5-32b","messages":[{"role":"user","content":"측정"}]}');
+  await page.getByRole("button", { name: "워밍업" }).click();
+  await page.getByRole("button", { name: "녹화" }).click();
+  const downloadBtn = page.getByRole("button", { name: /rbln_0.pb 다운로드/ });
+  await expect(downloadBtn).toBeVisible();
+  const downloadPromise = page.waitForEvent("download");
+  await downloadBtn.click();
+  const download = await downloadPromise;
+  expect(download.suggestedFilename()).toBe("rbln_0.pb");
+  await page.getByRole("button", { name: "세션 종료" }).click();
+  await expect(page.getByTestId("profile-phase")).toHaveCount(0);
+
   // 4. 모델 화면 -> 확인 문구 미입력 시 삭제 버튼 비활성, 정확히 입력 후 삭제
   await page.getByRole("button", { name: "모델", exact: true }).click();
   const modelCard = page.getByTestId("model-card-exaone");
@@ -57,6 +75,7 @@ test("login -> immediate 30m chart -> issue key -> model delete confirmation -> 
   });
   expect(trig.ok()).toBeTruthy();
 
+  await page.getByRole("button", { name: "모니터링" }).click();
   await expect(page.getByTestId("circuit-live-feed")).toContainText("TDR_EVENT");
   await expect(page.getByTestId("gateway-rps-chart").getByTestId("circuit-marker-1")).toBeVisible();
   await expect(page.getByTestId("npu-endpoints-table")).toContainText("CIRCUIT_OPEN");

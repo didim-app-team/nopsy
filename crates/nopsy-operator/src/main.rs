@@ -4,7 +4,14 @@ use nopsy_operator::crd::NopsyModel;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match std::env::args().nth(1).as_deref() {
-        Some("crdgen") => print!("{}", serde_yaml::to_string(&NopsyModel::crd())?),
+        Some("crdgen") => {
+            print!("{}", serde_yaml::to_string(&NopsyModel::crd())?);
+            println!("---");
+            print!(
+                "{}",
+                serde_yaml::to_string(&nopsy_operator::profile::NopsyProfile::crd())?
+            );
+        }
         Some("run") => {
             tracing_subscriber::fmt()
                 .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())

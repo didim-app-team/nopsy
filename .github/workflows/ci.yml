@@ -96,8 +96,9 @@ jobs:
           node_image: kindest/node:v1.34.0
       - name: server-side dry-run (CRD 스키마 포함)
         run: |
-          kubectl apply -f deploy/k8s/base/namespace.yaml -f deploy/k8s/base/crd/nopsymodels.nopsy.ai.yaml
+          kubectl apply -f deploy/k8s/base/namespace.yaml -f deploy/k8s/base/crd/nopsymodels.nopsy.ai.yaml -f deploy/k8s/base/crd/nopsyprofiles.nopsy.ai.yaml
           kubectl wait --for=condition=Established crd/nopsymodels.nopsy.ai --timeout=60s
+          kubectl wait --for=condition=Established crd/nopsyprofiles.nopsy.ai --timeout=60s
           kubectl apply --server-side --dry-run=server -f /tmp/base.yaml
           kubectl apply --server-side --dry-run=server -f /tmp/samples.yaml
 

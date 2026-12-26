@@ -10,6 +10,7 @@ pub mod models;
 pub mod monitoring;
 pub mod openapi;
 pub mod ops;
+pub mod profiles;
 pub mod spa;
 pub mod state;
 pub mod usage;
@@ -55,6 +56,18 @@ pub fn build_router(state: AdminState) -> Router {
         .route("/monitoring/npu", get(monitoring::get_npu_monitoring))
         .route("/monitoring/placement", get(monitoring::get_placement_monitoring))
         .route("/events/circuit", get(monitoring::stream_circuit_events))
+        .route("/profiles", get(profiles::list_profiles).post(profiles::create_profile))
+        .route(
+            "/profiles/{name}",
+            get(profiles::get_profile).delete(profiles::delete_profile),
+        )
+        .route("/profiles/{name}/warmup", axum::routing::post(profiles::warmup_profile))
+        .route(
+            "/profiles/{name}/capture",
+            axum::routing::post(profiles::capture_profile),
+        )
+        .route("/profiles/{name}/files", get(profiles::list_profile_files))
+        .route("/profiles/{name}/files/{*file}", get(profiles::download_profile_file))
         .layer(middleware::from_fn_with_state(state.auth.clone(), auth::require_bearer))
         .with_state(state.clone());
 

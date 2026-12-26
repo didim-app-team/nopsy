@@ -374,6 +374,13 @@ pub struct NopsyModelStatusSchema {
         crate::monitoring::get_npu_monitoring,
         crate::monitoring::get_placement_monitoring,
         crate::monitoring::stream_circuit_events,
+        crate::profiles::list_profiles,
+        crate::profiles::get_profile,
+        crate::profiles::create_profile,
+        crate::profiles::delete_profile,
+        crate::profiles::warmup_profile,
+        crate::profiles::capture_profile,
+        crate::profiles::list_profile_files,
     ),
     components(schemas(
         crate::error::ErrorBody,
@@ -454,6 +461,12 @@ pub struct NopsyModelStatusSchema {
         crate::monitoring::PlacementSamplePoint,
         crate::monitoring::PlacementMonitoringResponse,
         crate::monitoring::SequencedCircuitEvent,
+        crate::profiles::CreateProfileRequest,
+        crate::profiles::ProfileView,
+        crate::profiles::ProfilesResponse,
+        crate::profiles::CaptureRequest,
+        crate::profiles::CaptureResponse,
+        crate::profiles::ProfileFilesResponse,
     ))
 )]
 pub struct ApiDoc;

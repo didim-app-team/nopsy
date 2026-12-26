@@ -1064,6 +1064,155 @@
         }
       }
     },
+    "/api/admin/v1/profiles": {
+      "get": {
+        "tags": [
+          "crate::profiles"
+        ],
+        "operationId": "list_profiles",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfilesResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "crate::profiles"
+        ],
+        "operationId": "create_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProfileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/v1/profiles/{name}": {
+      "get": {
+        "tags": [
+          "crate::profiles"
+        ],
+        "operationId": "get_profile",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileView"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "crate::profiles"
+        ],
+        "operationId": "delete_profile",
+        "responses": {
+          "200": {
+            "description": "deleted"
+          }
+        }
+      }
+    },
+    "/api/admin/v1/profiles/{name}/capture": {
+      "post": {
+        "tags": [
+          "crate::profiles"
+        ],
+        "operationId": "capture_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CaptureRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/v1/profiles/{name}/files": {
+      "get": {
+        "tags": [
+          "crate::profiles"
+        ],
+        "operationId": "list_profile_files",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileFilesResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/admin/v1/profiles/{name}/warmup": {
+      "post": {
+        "tags": [
+          "crate::profiles"
+        ],
+        "operationId": "warmup_profile",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileView"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/admin/v1/usage": {
       "get": {
         "tags": [
@@ -1291,6 +1440,24 @@
           }
         }
       },
+      "CaptureRequest": {
+        "type": "object",
+        "required": [
+          "request"
+        ],
+        "properties": {
+          "request": {}
+        }
+      },
+      "CaptureResponse": {
+        "type": "object",
+        "required": [
+          "response"
+        ],
+        "properties": {
+          "response": {}
+        }
+      },
       "CatalogModelSchema": {
         "type": "object",
         "required": [
@@ -1456,6 +1623,27 @@
           },
           "spec": {
             "$ref": "#/components/schemas/NopsyModelSpecSchema"
+          }
+        }
+      },
+      "CreateProfileRequest": {
+        "type": "object",
+        "required": [
+          "model",
+          "role"
+        ],
+        "properties": {
+          "confirm": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
           }
         }
       },
@@ -3336,6 +3524,87 @@
           },
           "product": {
             "type": "string"
+          }
+        }
+      },
+      "ProfileFilesResponse": {
+        "type": "object",
+        "required": [
+          "files"
+        ],
+        "properties": {
+          "files": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ProfileView": {
+        "type": "object",
+        "required": [
+          "name",
+          "model",
+          "role",
+          "phase",
+          "warmup_done",
+          "captured",
+          "needs_confirm"
+        ],
+        "properties": {
+          "captured": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "needs_confirm": {
+            "type": "boolean"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "pod": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "role": {
+            "type": "string"
+          },
+          "warmup_done": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ProfilesResponse": {
+        "type": "object",
+        "required": [
+          "profiles"
+        ],
+        "properties": {
+          "profiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProfileView"
+            }
           }
         }
       },

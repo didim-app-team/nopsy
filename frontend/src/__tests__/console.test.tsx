@@ -120,6 +120,8 @@ describe("Nopsy Admin Console SPA", () => {
       ],
     };
 
+    const profileState: { current: Schemas["ProfileView"] | null } = { current: null };
+
     fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = (init?.method ?? "GET").toUpperCase();
@@ -328,6 +330,39 @@ describe("Nopsy Admin Console SPA", () => {
       }
       if (url === "/api/admin/v1/config/gateway" && method === "GET") {
         return Response.json({ present: false, config: null });
+      }
+      if (url === "/api/admin/v1/profiles" && method === "GET") {
+        return Response.json({ profiles: profileState.current ? [profileState.current] : [] });
+      }
+      if (url === "/api/admin/v1/profiles" && method === "POST") {
+        profileState.current = {
+          name: "session",
+          model: "exaone",
+          role: "agg",
+          phase: "Ready",
+          mode: "drain",
+          pod: "session-pod",
+          warmup_done: false,
+          captured: false,
+          message: null,
+          needs_confirm: true,
+        };
+        return Response.json(profileState.current, { status: 201 });
+      }
+      if (url === "/api/admin/v1/profiles/session/warmup" && method === "POST") {
+        if (profileState.current) profileState.current = { ...profileState.current, warmup_done: true };
+        return Response.json(profileState.current);
+      }
+      if (url === "/api/admin/v1/profiles/session/capture" && method === "POST") {
+        if (profileState.current) profileState.current = { ...profileState.current, captured: true, warmup_done: true };
+        return Response.json({ response: { ok: true } });
+      }
+      if (url === "/api/admin/v1/profiles/session/files" && method === "GET") {
+        return Response.json({ files: ["rbln_0.pb"] });
+      }
+      if (url === "/api/admin/v1/profiles/session" && method === "DELETE") {
+        profileState.current = null;
+        return Response.json({ deleted: "session" });
       }
       if (url === "/api/admin/v1/models" && method === "GET") {
         return Response.json({
@@ -719,5 +754,28 @@ describe("Nopsy Admin Console SPA", () => {
     await user.type(rpmInput, "0");
     await user.click(screen.getByRole("button", { name: /키 발급/i }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/rpm_limit must be >= 1/i);
+  });
+
+  it("keeps profile start and capture disabled until confirm and warmup", async () => {
+    mockDefaultApi();
+    window.sessionStorage.setItem(SESSION_TOKEN_KEY, "adm_valid");
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "Profile" }));
+    const start = await screen.findByRole("button", { name: "세션 시작" });
+    expect(start).toBeDisabled();
+    await user.type(screen.getByLabelText("모델명 확인"), "exaone");
+    expect(start).toBeEnabled();
+    await user.click(start);
+    expect(await screen.findByTestId("profile-phase")).toHaveTextContent("Ready");
+    expect(screen.getByRole("button", { name: "녹화" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "워밍업" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "녹화" })).toBeEnabled());
+    await user.clear(screen.getByLabelText("측정 요청"));
+    await user.click(screen.getByLabelText("측정 요청"));
+    await user.paste('{"model":"exaone-3.5-32b","messages":[]}');
+    await user.click(screen.getByRole("button", { name: "녹화" }));
+    expect(await screen.findByRole("button", { name: /rbln_0.pb 다운로드/ })).toBeInTheDocument();
   });
 });

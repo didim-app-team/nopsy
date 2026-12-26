@@ -6,7 +6,8 @@
 
 | 모듈 | 책임 |
 |------|------|
-| `crd` | `NopsyModel`(`nopsy.ai/v1alpha1`, Namespaced) spec/status 타입(`kube::CustomResource` + `schemars`). `crdgen` 서브커맨드가 CRD YAML을 출력한다 |
+| `crd` | `NopsyModel`(`nopsy.ai/v1alpha1`, Namespaced) spec/status 타입(`kube::CustomResource` + `schemars`). `crdgen` 서브커맨드가 `NopsyModel`·`NopsyProfile` CRD YAML을 출력한다 |
+| `profile`·`profile_controller` (M9) | `NopsyProfile` 검증, spare/drain 선택, 격리 Pod·claim 렌더, 세션 조정·TTL·drain 복구. 세션 이름은 `session`, Pod `<session>-pod`, claim `<session>-npu`. 사이드카는 `/profile`의 rank 경로 `.pb`를 8081에서 읽기 전용으로 제공한다 |
 | `validate` | 순수 함수 검증(제품×`modelImpl`×태스크×KV 규칙·`extraArgs` 예약 플래그 중복 금지). 위반 사유 목록을 모두 반환한다(`phase: Invalid`의 `message`) |
 | `args` | 검증된 spec → `vllm serve` 인자·환경변수. **Warm-up `Job`과 `Deployment`가 같은 결과를 쓴다**(인자 동일성) |
 | `render` | 순수 함수 렌더러: `ResourceClaimTemplate`·PVC·Warm-up `Job`·`Deployment`·`Service`·카탈로그 항목. K8s 호출 없음 |

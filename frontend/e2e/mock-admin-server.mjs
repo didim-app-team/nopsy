@@ -93,6 +93,7 @@ let endpoints = [
     updated_at_unix_ms: T0,
   },
 ];
+let profile = null;
 let models = [
   {
     name: "exaone",
@@ -327,6 +328,56 @@ const server = createServer(async (req, res) => {
         key: newKey,
         token: `nopsy_${id}_deadbeefcafebabe0123456789abcdef`,
       });
+      return;
+    }
+
+    if (pathname === "/api/admin/v1/profiles" && req.method === "GET") {
+      sendJson(res, 200, { profiles: profile ? [profile] : [] });
+      return;
+    }
+    if (pathname === "/api/admin/v1/profiles" && req.method === "POST") {
+      const body = await readJson(req);
+      if (body.confirm !== body.model) {
+        sendJson(res, 400, { error: { code: "validation_failed", message: "confirm", details: [] } });
+        return;
+      }
+      profile = {
+        name: "session",
+        model: body.model,
+        role: body.role,
+        phase: "Ready",
+        mode: "drain",
+        pod: "session-pod",
+        warmup_done: false,
+        captured: false,
+        message: null,
+        needs_confirm: true,
+      };
+      sendJson(res, 201, profile);
+      return;
+    }
+    if (pathname === "/api/admin/v1/profiles/session/warmup" && req.method === "POST") {
+      profile = { ...profile, warmup_done: true };
+      sendJson(res, 200, profile);
+      return;
+    }
+    if (pathname === "/api/admin/v1/profiles/session/capture" && req.method === "POST") {
+      profile = { ...profile, captured: true, warmup_done: true };
+      sendJson(res, 200, { response: { ok: true } });
+      return;
+    }
+    if (pathname === "/api/admin/v1/profiles/session/files" && req.method === "GET") {
+      sendJson(res, 200, { files: profile?.captured ? ["rbln_0.pb"] : [] });
+      return;
+    }
+    if (pathname === "/api/admin/v1/profiles/session/files/rbln_0.pb" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/octet-stream" });
+      res.end("pb");
+      return;
+    }
+    if (pathname === "/api/admin/v1/profiles/session" && req.method === "DELETE") {
+      profile = null;
+      sendJson(res, 200, { deleted: "session" });
       return;
     }
 

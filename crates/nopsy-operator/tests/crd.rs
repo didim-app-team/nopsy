@@ -4,11 +4,10 @@ use std::path::Path;
 
 use kube::CustomResourceExt;
 use nopsy_operator::crd::NopsyModel;
+use nopsy_operator::profile::NopsyProfile;
 
-#[test]
-fn deployed_crd_matches_rust_types() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/k8s/base/crd/nopsymodels.nopsy.ai.yaml");
-    let want = serde_yaml::to_string(&NopsyModel::crd()).unwrap();
+fn assert_crd(file: &str, want: String) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../deploy/k8s/base/crd/{file}"));
     if std::env::var("UPDATE_CRD").is_ok() {
         std::fs::write(&path, &want).unwrap();
     }
@@ -16,6 +15,18 @@ fn deployed_crd_matches_rust_types() {
     assert_eq!(
         got, want,
         "CRD가 오래됨: UPDATE_CRD=1 cargo test -p nopsy-operator --test crd"
+    );
+}
+
+#[test]
+fn deployed_crd_matches_rust_types() {
+    assert_crd(
+        "nopsymodels.nopsy.ai.yaml",
+        serde_yaml::to_string(&NopsyModel::crd()).unwrap(),
+    );
+    assert_crd(
+        "nopsyprofiles.nopsy.ai.yaml",
+        serde_yaml::to_string(&NopsyProfile::crd()).unwrap(),
     );
 }
 

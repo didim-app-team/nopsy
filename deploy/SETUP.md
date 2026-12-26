@@ -78,6 +78,10 @@ kubectl -n nopsy-serving get nopsymodels          # PHASE: WarmingUp → Ready
 
 `phase` 의미: `Invalid`(스펙 검증 실패, `status.message`에 모든 위반 사유) · `WarmingUp`(PVC 확보·Warm-up Job·롤아웃 진행) · `Ready` · `Degraded`(Warm-up 실패 — **기존 Deployment와 카탈로그는 유지**, `message`에 사유).
 
+### RBLN Profiler 진단 세션
+
+모델이 `Ready`가 된 뒤 관리 콘솔 **Profile** 탭에서 세션을 연다. replica가 1개면 모델 CR 이름을 입력해야 시작할 수 있다. 세션이 `Ready`가 되면 워밍업 → 측정 요청 수정 → 녹화 → `.pb` 다운로드 → 세션 종료 순서로 진행한다. 받은 파일은 관리자 PC에서 `https://ui.perfetto.dev`로 연다. 세션은 기본 30분 뒤 자동으로 정리된다. 실제 NPU에서 `.pb`가 생성되는지는 아직 실장비로 확인하지 않았다.
+
 - 최초 배포·스펙(이미지·모델·NPU·엔진·태스크) 변경 시 operator가 동일 이미지·인자로 Warm-up Job을 먼저 실행해 컴파일 캐시(RWX PVC)를 채운 뒤에만 Deployment를 롤아웃한다. `replicas` 변경은 Warm-up 없이 즉시 반영된다.
 - Cold Compile은 모델에 따라 수십 분~1시간이 걸린다(`startupProbe` 최대 1시간).
 - 게이트드 모델 등 Hugging Face 인증이 필요한 가중치는 현재 CR로 토큰을 주입할 수 없다: 캐시 PVC의 `/cache/hf`에 미리 받아 두거나 접근 가능한 미러를 쓴다.

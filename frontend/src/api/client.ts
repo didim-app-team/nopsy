@@ -214,6 +214,28 @@ export const adminApi = {
   getPlacementDefrag: () =>
     apiRequest<Schemas["PlacementDefragResponse"]>("/api/admin/v1/placement/defrag"),
 
+  listProfiles: () => apiRequest<Schemas["ProfilesResponse"]>("/api/admin/v1/profiles"),
+
+  createProfile: (body: Schemas["CreateProfileRequest"]) =>
+    apiRequest<Schemas["ProfileView"]>("/api/admin/v1/profiles", { method: "POST", body }),
+
+  warmupProfile: (name: string) =>
+    apiRequest<Schemas["ProfileView"]>(`/api/admin/v1/profiles/${encodeURIComponent(name)}/warmup`, {
+      method: "POST",
+    }),
+
+  captureProfile: (name: string, body: Schemas["CaptureRequest"]) =>
+    apiRequest<Schemas["CaptureResponse"]>(`/api/admin/v1/profiles/${encodeURIComponent(name)}/capture`, {
+      method: "POST",
+      body,
+    }),
+
+  listProfileFiles: (name: string) =>
+    apiRequest<Schemas["ProfileFilesResponse"]>(`/api/admin/v1/profiles/${encodeURIComponent(name)}/files`),
+
+  deleteProfile: (name: string) =>
+    apiRequest<{ deleted: string }>(`/api/admin/v1/profiles/${encodeURIComponent(name)}`, { method: "DELETE" }),
+
   putPlacementDefrag: (body: Schemas["PutPlacementDefragRequest"], ifMatch?: string | null) =>
     apiRequest<Schemas["PlacementDefragResponse"]>("/api/admin/v1/placement/defrag", {
       method: "PUT",

@@ -4,6 +4,7 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - crd/nopsymodels.nopsy.ai.yaml
+  - crd/nopsyprofiles.nopsy.ai.yaml
   - operator
   - valkey
   - gateway
