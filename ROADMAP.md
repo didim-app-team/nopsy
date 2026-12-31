@@ -142,6 +142,26 @@
   - `auto` 모델은 `status.placement.selected`의 replica·그룹 크기로 확인 문구와 spare/drain을 판정한다.
   - kind에는 NPU가 없어 프로파일 Pod Ready와 실제 `.pb` 생성은 보지 않는다. capture·파일 수신은 admin Mock과, 스케줄되지 않는 Pod의 IP를 로컬 Mock으로 고정한 admin kind 테스트로 확인한다. kubelet이 스케줄된 Pod의 `podIP`를 덮어쓰기 때문이다. operator kind는 세션 CR → Pod 생성 → 삭제 후 Pod 부재와 컴파일 캐시 PVC 보존을 본다.
 
+### 후속. K3s 컴파일 캐시 RWX
+목표: K3s에서 `<cr>-compile-cache`가 `ReadWriteMany`로 Bound 되도록 RWX StorageClass 제공 절차와 검증을 고정한다. 계약은 지금처럼 RWX PVC를 Warm-up·서빙 Pod가 읽기·쓰기로 직접 마운트하는 방식을 유지한다(ARCHITECTURE.md §1.2, §3.6). NFS 원본을 로컬 PVC로 복사한 뒤 `readOnly`로 여는 스테이징은 넣지 않는다.
+
+- **결정 사항**:
+  - `operator`는 컴파일 캐시 PVC를 항상 `ReadWriteMany`로 만들고, `compileCache.storageClassName`을 그대로 넘긴다. 생략하면 클러스터 기본 StorageClass를 쓴다.
+  - K3s 1노드는 기본 `local-path`가 RWX를 거절하므로, 그 장비 디스크를 NFS로 내보내고 `csi-driver-nfs` StorageClass `rwx`를 만든다.
+  - K3s 2노드 이상은 모든 노드가 같은 볼륨을 봐야 하므로 NAS를 NFS 원본으로 두고 같은 CSI·StorageClass `rwx`를 쓴다. 1노드에 NAS가 있으면 1노드도 NAS를 쓴다.
+  - StorageClass `rwx`는 클러스터 기본값으로 두지 않는다(`local-path`는 다른 워크로드용으로 유지).
+  - 범위 밖: RWO 폴백, Longhorn, 사전 공개 local-rwx, 가중치/캐시 볼륨 분리, `fsGroup`, 엔진 시작 타임아웃.
+
+- **Step R.1 계약·런북**: `ARCHITECTURE.md` §3.6에 RWX StorageClass 전제를, `deploy/SETUP.md`에 1노드 로컬 NFS와 2노드 이상 NAS 절차·Bound 확인 명령을, operator `DESIGN.md`에 PVC 렌더 규칙(RWX, storageClassName 전달, `/cache` 읽기·쓰기 마운트)을 적는다.
+  - **Verify**: SETUP에 1노드·2노드 이상 절차와 `kubectl get pvc` Bound 확인이 있고, ARCHITECTURE·DESIGN이 SETUP을 가리킨다.
+- **Step R.2 렌더 고정**: 샘플·픽스처 PVC가 `ReadWriteMany`이고 `storageClassName`이 CR과 같으며, 생략 시 PVC에 `storageClassName`이 없음을 테스트한다. Warm-up Job·Deployment·프로파일 Pod는 같은 PVC를 `/cache`에 읽기·쓰기로 마운트한다.
+  - **Verify**: `cargo test -p nopsy-operator --test render` 통과.
+- **Step R.3 kind Pending 스모크**: kind에는 RWX 프로비저너가 없으므로 샘플 CR의 `<cr>-compile-cache`가 `Pending`이고 accessMode가 `ReadWriteMany`임을 확인한다.
+  - **Verify**: `NOPSY_TEST_KUBE_CONTEXT=kind-nopsy-test cargo test -p nopsy-operator --test kind -- --include-ignored` 통과.
+
+- **범위 밖**: 실제 K3s 노드 NFS export·NAS·NPU Warm-up Bound 스모크(실장비). PVC 용량 확장, 실패 Warm-up 재시도, 캐시 GC.
+- **구현 결과 (2026-12)**: SETUP §1.1·ARCHITECTURE §3.6·operator DESIGN에 1노드 로컬 NFS·2노드 이상 NAS 절차를 넣었다. 렌더 테스트로 PVC `ReadWriteMany`·storageClassName 전달·`/cache` 읽기·쓰기 마운트를 고정했고, kind에서 샘플 CR의 compile-cache PVC가 `ReadWriteMany`·`Pending`임을 확인했다. 실제 K3s Bound 스모크는 SETUP §8 미검증에 남긴다.
+
 ---
 
 ## 3. 미결정 및 추후 확장 항목 (Open & Deferred Items)

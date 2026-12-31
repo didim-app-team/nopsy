@@ -100,6 +100,26 @@ fn profile_pod_is_isolated_and_shares_trace_dir_with_sidecar() {
     assert_eq!(mount.read_only, Some(true));
     let cmd = side.command.clone().unwrap_or_default().join(" ");
     assert!(cmd.contains("os.walk"), "sidecar must list rank directories");
+    let cache = spec
+        .volumes
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|v| v.name == "compile-cache")
+        .unwrap();
+    assert_eq!(
+        cache.persistent_volume_claim.as_ref().unwrap().claim_name,
+        "exaone-3-5-32b-compile-cache"
+    );
+    let cache_mount = vllm
+        .volume_mounts
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|m| m.name == "compile-cache")
+        .unwrap();
+    assert_eq!(cache_mount.mount_path, "/cache");
+    assert_ne!(cache_mount.read_only, Some(true));
     let serving = render(&nm).unwrap();
     let warm_env = serving.units[0]
         .warmup

@@ -732,3 +732,60 @@ spec:
         assert!(!s.contains("termination-log"));
     }
 }
+
+fn cache_mount(
+    mounts: &Option<Vec<k8s_openapi::api::core::v1::VolumeMount>>,
+) -> &k8s_openapi::api::core::v1::VolumeMount {
+    mounts
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|m| m.name == "compile-cache")
+        .expect("compile-cache mount")
+}
+
+#[test]
+fn compile_cache_pvc_is_rwx_and_mounted_writable() {
+    for p in cases() {
+        let nm = load(&p);
+        let r = render(&nm).unwrap();
+        let spec = r.pvc.spec.as_ref().unwrap();
+        assert_eq!(
+            spec.access_modes.as_deref(),
+            Some(&["ReadWriteMany".to_string()][..]),
+            "{}",
+            p.display()
+        );
+        assert_eq!(
+            spec.storage_class_name,
+            nm.spec.compile_cache.storage_class_name,
+            "{}",
+            p.display()
+        );
+        let claim = format!("{}-compile-cache", nm.metadata.name.clone().unwrap());
+        assert_eq!(r.pvc.metadata.name.as_deref(), Some(claim.as_str()));
+        for u in &r.units {
+            for pod in [
+                u.warmup.spec.as_ref().unwrap().template.spec.as_ref().unwrap(),
+                u.deployment.spec.as_ref().unwrap().template.spec.as_ref().unwrap(),
+            ] {
+                let vol = pod
+                    .volumes
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v.name == "compile-cache")
+                    .unwrap();
+                assert_eq!(vol.persistent_volume_claim.as_ref().unwrap().claim_name, claim);
+                assert_ne!(vol.persistent_volume_claim.as_ref().unwrap().read_only, Some(true));
+                let m = cache_mount(&pod.containers[0].volume_mounts);
+                assert_eq!(m.mount_path, "/cache");
+                assert_ne!(m.read_only, Some(true));
+            }
+        }
+    }
+
+    // 픽스처 `cr13-rds`는 storageClassName을 생략한다 → PVC에도 필드가 없어 기본 StorageClass를 쓴다.
+    let omitted = by_name("cr13-rds");
+    assert!(omitted.pvc.spec.as_ref().unwrap().storage_class_name.is_none());
+}

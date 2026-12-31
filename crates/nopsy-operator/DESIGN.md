@@ -34,6 +34,8 @@
 
 환경변수: `VLLM_CACHE_ROOT=/cache/vllm`, `HF_HOME=/cache/hf`(둘 다 RWX 컴파일 캐시 PVC `/cache`). LMCache는 `cpu`: `LMCACHE_LOCAL_CPU=true`·`LMCACHE_MAX_LOCAL_CPU_SIZE=<cpuMaxGb>`, `rds`: `LMCACHE_LOCAL_CPU=false`·`LMCACHE_STORAGE_PLUGINS=RDSBackend`·`LMCACHE_EXTRA_CONFIG={"rds_max_chunks":..,"rds_buffer_size":..}`.
 
+컴파일 캐시 PVC `<cr>-compile-cache`는 항상 `accessModes: [ReadWriteMany]`이고 `storageClassName`은 `spec.compileCache.storageClassName`을 그대로 넣는다(생략 시 필드 없음 → 클러스터 기본 StorageClass). Warm-up `Job`·서빙 `Deployment`·프로파일 Pod는 이 PVC를 `/cache`에 읽기·쓰기로 마운트한다(`readOnly` 없음). 클러스터 RWX 제공 절차는 `deploy/SETUP.md`.
+
 ## 리소스 이름·라벨
 
 `<cr>` = CR 이름. `ResourceClaimTemplate` `<cr>-npu`(자동 배치는 `<cr>-npu-<pin8>`), PVC `<cr>-compile-cache`, `Deployment`·`Service` `<cr>`, Warm-up `Job` `<cr>-warmup-<hash8>`(spec가 바뀌면 새 `Job`). 모든 리소스에 `app.kubernetes.io/managed-by=nopsy-operator`, `nopsy.ai/model=<servedModelName>`, Pod에는 `nopsy.ai/role=agg`. Warm-up `Job` Pod에는 `nopsy.ai/model`을 붙이지 않는다(telemetry·`Service`가 워밍업 Pod를 서빙 엔드포인트로 오인하지 않도록 `nopsy.ai/role=warmup`).
@@ -97,7 +99,7 @@
 ## Commands
 
 ```bash
-cargo test -p nopsy-operator                      # 검증 테이블·렌더러 골든·CRD 일치·조정 루프(가짜 API 서버) (외부 의존 없음)
+cargo test -p nopsy-operator                      # 검증 테이블·렌더러 골든·CRD 일치·조정 루프(가짜 API 서버)·컴파일 캐시 RWX 마운트 (외부 의존 없음)
 UPDATE_GOLDEN=1 cargo test -p nopsy-operator --test render golden   # 골든 갱신 후 git diff 검토
 UPDATE_CRD=1 cargo test -p nopsy-operator --test crd                # CRD 매니페스트 갱신
 cargo run -p nopsy-operator -- crdgen             # CRD YAML 출력
@@ -107,6 +109,7 @@ cargo run -p nopsy-operator -- run                # 컨트롤러 실행(현재 k
 # 실제 API 서버 통합 테스트(kind, DRA·NPU 없음 → Warm-up Pod는 Pending; ResourceSlice는 테스트가 직접 만든다):
 kind create cluster --name nopsy-test --image kindest/node:v1.34.0
 NOPSY_TEST_KUBE_CONTEXT=kind-nopsy-test cargo test -p nopsy-operator --test kind -- --include-ignored
+# kind에는 RWX StorageClass가 없어 compile-cache PVC는 Pending이 정상이다.
 ```
 
 골든 입력은 `deploy/k8s/base/samples/*.yaml`(태스크별 샘플 6종)과 `tests/fixtures/*.yaml`(RDS 등 테스트 전용)이다.

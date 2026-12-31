@@ -10,9 +10,74 @@ Kubernetes(NPU 노드 포함)에 Nopsy 스택(operator·gateway·telemetry·admi
 |------|------|
 | Kubernetes | **v1.34+** (DRA `resource.k8s.io/v1` GA) |
 | NPU 드라이버 | RCNS **NPU Operator를 DRA 모드**로 설치 — `DeviceClass npu.rebellions.ai`, 장치 속성 `productName`·`resource.kubernetes.io/pcieRoot` 노출, 호스트 RSMD(`:50051`) 실행 |
-| 스토리지 | **RWX** StorageClass(컴파일 캐시 PVC 공유). `NopsyModel.spec.compileCache.storageClassName`에 지정 |
+| 스토리지 | **RWX** StorageClass(컴파일 캐시 PVC 공유). `NopsyModel.spec.compileCache.storageClassName`에 지정. K3s는 §1.1 |
 | 이미지 | `nopsy-gateway`·`nopsy-telemetry`·`nopsy-operator`·`nopsy-admin`(§2), 서빙 이미지(`repo.rebellions.ai/rebellions/rbln-serve:<tag>`; 오디오는 `vllm-rbln[audio]` 태그) |
 | (RDS 오프로딩) | CR13 + `lmcache-rbln` RDS: 노드 라벨 `rebellions.ai/rds.present=true`, `/dev/rblnfs*` 노출 |
+
+### 1.1 K3s RWX StorageClass
+
+Nopsy는 컴파일 캐시 PVC를 항상 `ReadWriteMany`로 만들고 Warm-up·서빙 Pod가 같은 PVC를 읽기·쓰기로 마운트한다. K3s 기본 StorageClass `local-path`는 `ReadWriteOnce`만 지원하므로, `compileCache.storageClassName: rwx`인 PVC는 RWX 클래스가 없으면 `Pending`에 남는다. `rwx`를 클러스터 기본 StorageClass로 바꾸지 않는다.
+
+공통: 모든 K3s 노드에 NFS 클라이언트(`nfs-common` 또는 `nfs-utils`)를 설치한 뒤 CSI를 올린다. 1노드는 `controller.replicas=1`을 유지한다.
+
+```bash
+helm repo add csi-driver-nfs https://kubernetes-csi.github.io/csi-driver-nfs
+helm repo update csi-driver-nfs
+helm install csi-driver-nfs csi-driver-nfs/csi-driver-nfs \
+  --namespace kube-system --version 4.13.6 \
+  --set controller.replicas=1
+```
+
+**1노드(NAS 없음)**: 그 장비에 NFS 서버(`nfs-kernel-server` 또는 `nfs-utils`)를 설치하고 디스크를 내보낸다.
+
+```bash
+sudo mkdir -p /var/lib/nopsy/nfs
+echo '/var/lib/nopsy/nfs *(rw,sync,no_subtree_check,no_root_squash)' | sudo tee /etc/exports.d/nopsy.exports
+sudo exportfs -ra
+NODE_IP=$(kubectl get node -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+```
+
+**2노드 이상(또는 1노드에 NAS가 있을 때)**: NAS export를 원본으로 쓴다. `NODE_IP` 대신 NAS 주소, `/var/lib/nopsy/nfs` 대신 NAS export 경로를 넣는다. 모든 노드가 그 주소로 NFS를 마운트할 수 있어야 한다.
+
+```bash
+kubectl apply -f - <<EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: rwx
+provisioner: nfs.csi.k8s.io
+parameters:
+  server: ${NODE_IP}
+  share: /var/lib/nopsy/nfs
+reclaimPolicy: Retain
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+mountOptions:
+  - nfsvers=4.1
+  - hard
+EOF
+```
+
+확인: 샘플 CR을 적용하기 전에 시험 PVC가 Bound 되는지 본다.
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: nopsy-rwx-probe
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: rwx
+  resources:
+    requests:
+      storage: 1Gi
+EOF
+kubectl wait --for=jsonpath='{.status.phase}'=Bound pvc/nopsy-rwx-probe --timeout=60s
+kubectl delete pvc nopsy-rwx-probe
+```
+
+모델 배포 후 `<cr>-compile-cache`도 `RWX`·`Bound`여야 한다(`kubectl -n nopsy-serving get pvc`). Bound 되지 않으면 `kubectl describe pvc`의 `ProvisioningFailed`를 본다.
 
 ## 2. 이미지 빌드
 
@@ -151,6 +216,7 @@ NOPSY_TEST_VALKEY_URL=redis://127.0.0.1:6390 cargo test --workspace -- --ignored
 
 kind create cluster --name nopsy-test --image kindest/node:v1.34.0   # operator·admin ↔ 실제 API 서버
 NOPSY_TEST_KUBE_CONTEXT=kind-nopsy-test cargo test -p nopsy-operator --test kind -- --include-ignored
+# kind에는 RWX 프로비저너가 없어 `<cr>-compile-cache`는 ReadWriteMany·Pending이 정상이다.
 NOPSY_TEST_KUBE_CONTEXT=kind-nopsy-test cargo test -p nopsy-admin --test kind -- --include-ignored
 
 deploy/smoke/smoke.sh                                   # Mock 서빙·K8s → gateway·admin 컨테이너 → 사용량 조회·키 발급·인증
@@ -164,4 +230,5 @@ kubectl kustomize deploy/k8s/base | kubeconform -strict -ignore-missing-schemas 
 - 자동 배치: 실제 `npu.rebellions.ai` 드라이버가 게시하는 `ResourceSlice`(`sid` 유일성·`capacity.memory`)와 CEL `sid in [...]` 할당, vLLM `/metrics` 이름, Warm-up 측정 스크립트(`curl`·`awk` 존재), `RBLN-CR13`·`RBLN-CA22` 실제 장치 메모리.
 - P/D 분리: EPP·routing sidecar 플래그·이미지, NIXL RoCE KV 전송, `InferencePool` 라우팅(1P1D 수동 스모크).
 - Rebel100(CR13) RoCE/RDS 경로, 실제 Cold Compile 시간과 PVC 용량 산정.
+- K3s 1노드 로컬 NFS·2노드 이상 NAS에서 StorageClass `rwx`로 `<cr>-compile-cache` Bound와 Warm-up 기록.
 - `ml-onnx` 가드레일·L3 시맨틱 캐시의 실모델 벤치마크.

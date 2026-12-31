@@ -87,8 +87,22 @@ async fn controller_applies_everything_to_a_real_api_server_and_preserves_pvc() 
 
     let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(client.clone(), &ns);
     let jobs: Api<Job> = Api::namespaced(client.clone(), &ns);
-    wait("PVC", || async {
+    let pvc = wait("PVC", || async {
         pvcs.get_opt("exaone-3-5-32b-compile-cache").await.unwrap()
+    })
+    .await;
+    assert_eq!(
+        pvc.spec.as_ref().and_then(|s| s.access_modes.as_deref()),
+        Some(&["ReadWriteMany".to_string()][..])
+    );
+    assert_eq!(
+        pvc.spec.as_ref().and_then(|s| s.storage_class_name.as_deref()),
+        Some("rwx")
+    );
+    // kind 기본 StorageClass는 RWX를 만들지 못하고, 샘플이 가리키는 `rwx` 클래스도 없다.
+    wait("compile-cache PVC Pending", || async {
+        let p = pvcs.get("exaone-3-5-32b-compile-cache").await.unwrap();
+        (p.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Pending")).then_some(())
     })
     .await;
     wait("claim template", || async {
