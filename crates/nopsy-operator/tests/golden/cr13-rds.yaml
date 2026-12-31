@@ -89,8 +89,6 @@ spec:
         - '512'
         - --max-num-seqs
         - '4'
-        - --rbln-num-devices-per-local-rank
-        - '1'
         - --data-parallel-size
         - '2'
         - --enable-prefix-caching
@@ -103,7 +101,7 @@ spec:
         command:
         - /bin/sh
         - -c
-        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/v1/models >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
         - vllm-warmup
         env:
         - name: VLLM_CACHE_ROOT
@@ -116,6 +114,10 @@ spec:
           value: RDSBackend
         - name: LMCACHE_EXTRA_CONFIG
           value: '{"rds_max_chunks":2000,"rds_buffer_size":4096}'
+        - name: PYTHONHASHSEED
+          value: '0'
+        - name: LMCACHE_CHUNK_SIZE
+          value: '1024'
         image: img:0.12.1
         name: vllm
         ports:
@@ -167,6 +169,7 @@ metadata:
     name: rds-model
     uid: uid-rds-model
 spec:
+  progressDeadlineSeconds: 7200
   replicas: 1
   selector:
     matchLabels:
@@ -209,8 +212,6 @@ spec:
         - '512'
         - --max-num-seqs
         - '4'
-        - --rbln-num-devices-per-local-rank
-        - '1'
         - --data-parallel-size
         - '2'
         - --enable-prefix-caching
@@ -233,7 +234,17 @@ spec:
           value: RDSBackend
         - name: LMCACHE_EXTRA_CONFIG
           value: '{"rds_max_chunks":2000,"rds_buffer_size":4096}'
+        - name: PYTHONHASHSEED
+          value: '0'
+        - name: LMCACHE_CHUNK_SIZE
+          value: '1024'
         image: img:0.12.1
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
         name: vllm
         ports:
         - containerPort: 8000
@@ -241,16 +252,16 @@ spec:
         readinessProbe:
           failureThreshold: 3
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8000
           periodSeconds: 10
         resources:
           claims:
           - name: npu
         startupProbe:
-          failureThreshold: 360
+          failureThreshold: 720
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8000
           periodSeconds: 10
         volumeMounts:

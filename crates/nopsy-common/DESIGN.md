@@ -9,6 +9,7 @@
 | `model` | `Task`, `Modality`, `ModelSpec`, `MmLimits` — `models.yaml`(§3.7) 항목과 1:1 serde 매핑 |
 | `request` | `Protocol`, `CanonicalRequest` — 인그레스 프로토콜과 무관한 내부 정규화 요청 |
 | `key` | `VirtualKey` — `keys.yaml`(§3.2) 항목 |
+| `health` | `NpuEndpointHealthSnapshot`와 `classify`/`RecoveryMachine`(§1.6·§3.5). `health==1`은 BUSY를 포함해 차단하지 않고, `P10`은 ATOM 스로틀·CR13은 고온일 때만 감쇠 |
 | `traits` | `KeyStore`, `TokenEstimator`, `QuotaLimiter`, `ModelRouter`, `EndpointRouter`, `GuardrailEngine`, `CacheStore` |
 
 ## 설계 결정

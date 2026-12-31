@@ -1,13 +1,15 @@
 //! 검증된 spec → `vllm serve` 인자·환경변수(DESIGN.md 매핑 표).
 
-use crate::crd::{KvDtype, NopsyModelSpec, OffloadTier, TaskKind};
+use crate::crd::{KvDtype, ModelImpl, NopsyModelSpec, OffloadTier, TaskKind};
 use crate::validate::effective_impl;
 
 pub const PORT: u16 = 8000;
 /// P/D decode Pod에서 vLLM이 듣는 포트(앞단 routing sidecar가 `PORT`를 차지한다).
 pub const DECODE_VLLM_PORT: u16 = 8200;
 /// NIXL 핸드셰이크 side channel(ZMQ/TCP) 포트. KV 본체는 RoCE로 이동한다.
-pub const NIXL_SIDE_CHANNEL_PORT: u16 = 5600;
+/// 공식 기본값: prefill 5559, decode 5659. DP rank `+2` 오프셋은 엔진이 맡는다.
+pub const NIXL_PREFILL_SIDE_CHANNEL_PORT: u16 = 5559;
+pub const NIXL_DECODE_SIDE_CHANNEL_PORT: u16 = 5659;
 /// KV 이벤트(ZMQ) 발행 포트(llm-d EPP 구독용).
 pub const KV_EVENTS_PORT: u16 = 5556;
 pub const CACHE_ROOT: &str = "/cache";
@@ -98,13 +100,15 @@ pub fn serve_role(spec: &NopsyModelSpec, role: Role) -> Serve {
     if let Some(n) = eng.max_num_seqs {
         flag("--max-num-seqs", n.to_string());
     }
-    // ATOM(transformers)은 칩 수, Rebel100은 카드 내부 분할(Internal RSD)이라 항상 1.
-    let devices = if spec.npu.product.is_atom() {
-        spec.npu.devices_per_replica
-    } else {
-        1
-    };
-    flag("--rbln-num-devices-per-local-rank", devices.to_string());
+    // `--rbln-num-devices-per-local-rank`는 transformers 전용. vllm은 DRA/CDI가 준 장치를 엔진이 고른다.
+    if imp == ModelImpl::Transformers {
+        let devices = if spec.npu.product.is_atom() {
+            spec.npu.devices_per_replica
+        } else {
+            1
+        };
+        flag("--rbln-num-devices-per-local-rank", devices.to_string());
+    }
     if let Some(p) = eng.parallelism {
         if p.tensor > 1 {
             flag("--tensor-parallel-size", p.tensor.to_string());
@@ -217,14 +221,23 @@ pub fn serve_role(spec: &NopsyModelSpec, role: Role) -> Serve {
             }
             OffloadTier::None => {}
         }
-    }
-    if disagg.is_some() {
-        env.push(("VLLM_NIXL_SIDE_CHANNEL_HOST".into(), "$(POD_IP)".into()));
-        env.push(("VLLM_NIXL_SIDE_CHANNEL_PORT".into(), NIXL_SIDE_CHANNEL_PORT.to_string()));
-        if role == Role::Prefill && tier != OffloadTier::None {
+        if o.tier != OffloadTier::None {
+            // 미설정 시 RBLNLMCacheConnectorV1이 RuntimeError로 기동을 거절한다.
+            env.push(("PYTHONHASHSEED".into(), "0".into()));
             if let Some(b) = eng.block_size {
                 env.push(("LMCACHE_CHUNK_SIZE".into(), b.to_string()));
             }
+        }
+    }
+    if disagg.is_some() {
+        env.push(("VLLM_NIXL_SIDE_CHANNEL_HOST".into(), "$(POD_IP)".into()));
+        let nixl_port = if role == Role::Decode {
+            NIXL_DECODE_SIDE_CHANNEL_PORT
+        } else {
+            NIXL_PREFILL_SIDE_CHANNEL_PORT
+        };
+        env.push(("VLLM_NIXL_SIDE_CHANNEL_PORT".into(), nixl_port.to_string()));
+        if role == Role::Prefill && tier != OffloadTier::None {
             env.push(("LMCACHE_ENABLE_KV_EVENTS".into(), "true".into()));
             env.push(("LMCACHE_PRE_CACHING_HASH_ALGORITHM".into(), "sha256_cbor_64bit".into()));
         }
@@ -268,7 +281,7 @@ mod tests {
             .replace("blockSize: 16384", "blockSize: 1024")
             .replace("subBlockSize: 512", "subBlockSize: 256");
         let j = joined(&y);
-        assert!(j.contains("--rbln-num-devices-per-local-rank 1"), "{j}");
+        assert!(!j.contains("--rbln-num-devices-per-local-rank"), "{j}");
         assert!(j.contains("--tensor-parallel-size 2 --pipeline-parallel-size 2"), "{j}");
         assert!(!j.contains("--data-parallel-size"), "{j}");
     }
@@ -292,10 +305,14 @@ mod tests {
         assert!(j.contains("RBLNLMCacheConnectorV1"), "{j}");
         assert!(s.env.contains(&("LMCACHE_STORAGE_PLUGINS".into(), "RDSBackend".into())));
         assert!(s.env.contains(&("LMCACHE_LOCAL_CPU".into(), "false".into())));
+        assert!(s.env.contains(&("PYTHONHASHSEED".into(), "0".into())));
+        assert!(s.env.contains(&("LMCACHE_CHUNK_SIZE".into(), "1024".into())));
 
         let cpu = cr13.replace("dtype: fp8", "offload: { tier: cpu, cpuMaxGb: 10 }");
         let s = serve(&spec(&cpu));
         assert!(s.env.contains(&("LMCACHE_MAX_LOCAL_CPU_SIZE".into(), "10".into())));
+        assert!(s.env.contains(&("PYTHONHASHSEED".into(), "0".into())));
+        assert!(s.env.contains(&("LMCACHE_CHUNK_SIZE".into(), "1024".into())));
     }
 
     #[test]
@@ -343,6 +360,10 @@ mod tests {
                     .contains(&("VLLM_NIXL_SIDE_CHANNEL_HOST".into(), "$(POD_IP)".into()))
             );
         }
+        assert!(p.env.contains(&("VLLM_NIXL_SIDE_CHANNEL_PORT".into(), "5559".into())));
+        assert!(d.env.contains(&("VLLM_NIXL_SIDE_CHANNEL_PORT".into(), "5659".into())));
+        assert!(!p.args.iter().any(|a| a == "--rbln-num-devices-per-local-rank"));
+        assert!(!d.args.iter().any(|a| a == "--rbln-num-devices-per-local-rank"));
         // KV 이벤트 토픽은 풀이 보는 주소(`PodIP:8000`)다.
         let ev: serde_json::Value = serde_json::from_str(val(&d.args, "--kv-events-config").unwrap()).unwrap();
         assert_eq!(ev["topic"], "kv@$(POD_IP):8000@minimax-m2.7");
@@ -389,6 +410,8 @@ mod tests {
         assert!(has(&p, "LMCACHE_STORAGE_PLUGINS") && has(&p, "LMCACHE_ENABLE_KV_EVENTS"));
         assert!(!has(&d, "LMCACHE_STORAGE_PLUGINS") && !has(&d, "LMCACHE_ENABLE_KV_EVENTS"));
         assert!(p.env.contains(&("LMCACHE_CHUNK_SIZE".into(), "4096".into())));
+        assert!(p.env.contains(&("PYTHONHASHSEED".into(), "0".into())));
+        assert!(!d.env.iter().any(|(k, _)| k == "PYTHONHASHSEED"));
         assert_eq!(val(&p.args, "--gpu-memory-utilization"), Some("0.85"));
         assert_eq!(val(&d.args, "--gpu-memory-utilization"), None);
     }

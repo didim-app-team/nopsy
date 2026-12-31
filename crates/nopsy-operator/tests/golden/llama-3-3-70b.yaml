@@ -31,18 +31,14 @@ metadata:
 spec:
   spec:
     devices:
-      constraints:
-      - matchAttribute: resource.kubernetes.io/pcieRoot
-        requests:
-        - npu
       requests:
       - exactly:
           allocationMode: ExactCount
-          count: 4
+          count: 16
           deviceClassName: npu.rebellions.ai
           selectors:
           - cel:
-              expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CR13"
+              expression: device.attributes["npu.rebellions.ai"].productName == "RBLN-CA25"
         name: npu
 ---
 apiVersion: batch/v1
@@ -52,8 +48,8 @@ metadata:
     app.kubernetes.io/managed-by: nopsy-operator
     nopsy.ai/model: llama-3.3-70b
     nopsy.ai/role: warmup
-    nopsy.ai/spec-hash: 67346eea25b371c0
-  name: llama-3-3-70b-warmup-67346eea
+    nopsy.ai/spec-hash: c28984d655042a4e
+  name: llama-3-3-70b-warmup-c28984d6
   namespace: nopsy-serving
   ownerReferences:
   - apiVersion: nopsy.ai/v1alpha1
@@ -79,44 +75,29 @@ spec:
         - --revision
         - 0123456789abcdef0123456789abcdef01234567
         - --model-impl
-        - vllm
+        - transformers
         - --host
         - 0.0.0.0
         - --port
         - '8000'
         - --max-model-len
-        - '16384'
+        - '131072'
         - --block-size
-        - '1024'
-        - --max-num-batched-tokens
-        - '512'
+        - '16384'
         - --max-num-seqs
-        - '8'
-        - --rbln-num-devices-per-local-rank
         - '1'
-        - --tensor-parallel-size
-        - '4'
-        - --enable-prefix-caching
-        - --rbln-sub-block-size
-        - '256'
-        - --kv-cache-dtype
-        - fp8
-        - --kv-transfer-config
-        - '{"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}'
+        - --rbln-num-devices-per-local-rank
+        - '16'
         command:
         - /bin/sh
         - -c
-        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/v1/models >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
         - vllm-warmup
         env:
         - name: VLLM_CACHE_ROOT
           value: /cache/vllm
         - name: HF_HOME
           value: /cache/hf
-        - name: LMCACHE_LOCAL_CPU
-          value: 'true'
-        - name: LMCACHE_MAX_LOCAL_CPU_SIZE
-          value: '32'
         image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
         name: vllm
         ports:
@@ -125,8 +106,6 @@ spec:
         resources:
           claims:
           - name: npu
-          limits:
-            memory: 128Gi
         volumeMounts:
         - mountPath: /cache
           name: compile-cache
@@ -161,6 +140,7 @@ metadata:
     name: llama-3-3-70b
     uid: uid-llama-3-3-70b
 spec:
+  progressDeadlineSeconds: 7200
   replicas: 1
   selector:
     matchLabels:
@@ -176,7 +156,7 @@ spec:
   template:
     metadata:
       annotations:
-        nopsy.ai/spec-hash: 67346eea25b371c09201facc6a425a75eb53910e29723494fec9f3396860bc37
+        nopsy.ai/spec-hash: c28984d655042a4ef2391de3b41d07594ca69af314088159c6b61fe8eecb5171
       labels:
         app.kubernetes.io/instance: llama-3-3-70b
         app.kubernetes.io/managed-by: nopsy-operator
@@ -192,30 +172,19 @@ spec:
         - --revision
         - 0123456789abcdef0123456789abcdef01234567
         - --model-impl
-        - vllm
+        - transformers
         - --host
         - 0.0.0.0
         - --port
         - '8000'
         - --max-model-len
-        - '16384'
+        - '131072'
         - --block-size
-        - '1024'
-        - --max-num-batched-tokens
-        - '512'
+        - '16384'
         - --max-num-seqs
-        - '8'
-        - --rbln-num-devices-per-local-rank
         - '1'
-        - --tensor-parallel-size
-        - '4'
-        - --enable-prefix-caching
-        - --rbln-sub-block-size
-        - '256'
-        - --kv-cache-dtype
-        - fp8
-        - --kv-transfer-config
-        - '{"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}'
+        - --rbln-num-devices-per-local-rank
+        - '16'
         command:
         - vllm
         env:
@@ -223,11 +192,13 @@ spec:
           value: /cache/vllm
         - name: HF_HOME
           value: /cache/hf
-        - name: LMCACHE_LOCAL_CPU
-          value: 'true'
-        - name: LMCACHE_MAX_LOCAL_CPU_SIZE
-          value: '32'
         image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
         name: vllm
         ports:
         - containerPort: 8000
@@ -235,18 +206,16 @@ spec:
         readinessProbe:
           failureThreshold: 3
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8000
           periodSeconds: 10
         resources:
           claims:
           - name: npu
-          limits:
-            memory: 128Gi
         startupProbe:
-          failureThreshold: 360
+          failureThreshold: 720
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8000
           periodSeconds: 10
         volumeMounts:
@@ -296,7 +265,7 @@ name: llama-3.3-70b
 task: chat
 modalities:
 - text
-model_impl: vllm
-max_model_len: 16384
-sub_block_size: 256
+model_impl: transformers
+max_model_len: 131072
+sub_block_size: null
 mm_limits: null

@@ -24,6 +24,7 @@
 | `engine.modelImpl` | `--model-impl transformers\|vllm` (`auto` 금지) |
 | `maxModelLen`·`blockSize`·`maxNumBatchedTokens`·`maxNumSeqs` | `--max-model-len`·`--block-size`·`--max-num-batched-tokens`·`--max-num-seqs` |
 | ATOM·CR13(transformers) 장치 수 | `--rbln-num-devices-per-local-rank` = `devicesPerReplica`(ATOM) / `1`(CR13) |
+| CR13+vllm 장치 수 | 플래그 없음(`transformers` 전용 옵션을 넣지 않음. DRA/CDI 할당 장치를 엔진이 고름) |
 | `parallelism` (CR13+vllm) | `--tensor-parallel-size`·`--pipeline-parallel-size`·`--data-parallel-size` (1 초과일 때만) |
 | `task: embedding\|rerank` | `--runner pooling` |
 | `kvCache.prefixCaching` | `--enable-prefix-caching` + (`subBlockSize` → `--rbln-sub-block-size`, `prefixMatchUnit` → `--prefix-match-unit`) |
@@ -32,7 +33,7 @@
 | `offload.tier: cpu\|rds` | `--kv-transfer-config {"kv_connector":"RBLNLMCacheConnectorV1","kv_role":"kv_both"}` + 환경변수(`LMCACHE_*`) |
 | `extraArgs` | 그대로 뒤에 덧붙임(빈 토큰 및 전용 필드가 관리하는 플래그 중복 지정은 `validate`에서 거절) |
 
-환경변수: `VLLM_CACHE_ROOT=/cache/vllm`, `HF_HOME=/cache/hf`(둘 다 RWX 컴파일 캐시 PVC `/cache`). LMCache는 `cpu`: `LMCACHE_LOCAL_CPU=true`·`LMCACHE_MAX_LOCAL_CPU_SIZE=<cpuMaxGb>`, `rds`: `LMCACHE_LOCAL_CPU=false`·`LMCACHE_STORAGE_PLUGINS=RDSBackend`·`LMCACHE_EXTRA_CONFIG={"rds_max_chunks":..,"rds_buffer_size":..}`.
+환경변수: `VLLM_CACHE_ROOT=/cache/vllm`, `HF_HOME=/cache/hf`(둘 다 RWX 컴파일 캐시 PVC `/cache`). LMCache는 `PYTHONHASHSEED=0`·`LMCACHE_CHUNK_SIZE=<blockSize>`와 함께 `cpu`: `LMCACHE_LOCAL_CPU=true`·`LMCACHE_MAX_LOCAL_CPU_SIZE=<cpuMaxGb>`, `rds`: `LMCACHE_LOCAL_CPU=false`·`LMCACHE_STORAGE_PLUGINS=RDSBackend`·`LMCACHE_EXTRA_CONFIG={"rds_max_chunks":..,"rds_buffer_size":..}`. P/D는 `VLLM_NIXL_SIDE_CHANNEL_HOST=$(POD_IP)`, 포트 prefill `5559`·decode `5659`.
 
 컴파일 캐시 PVC `<cr>-compile-cache`는 항상 `accessModes: [ReadWriteMany]`이고 `storageClassName`은 `spec.compileCache.storageClassName`을 그대로 넣는다(생략 시 필드 없음 → 클러스터 기본 StorageClass). Warm-up `Job`·서빙 `Deployment`·프로파일 Pod는 이 PVC를 `/cache`에 읽기·쓰기로 마운트한다(`readOnly` 없음). 클러스터 RWX 제공 절차는 `deploy/SETUP.md`.
 
@@ -60,7 +61,7 @@
 
 - 이름: `<cr>-prefill`·`<cr>-decode`(Deployment), `<cr>-<role>-npu`(claim), `<cr>-<role>-warmup-<h8>`. Pod에 `nopsy.ai/role`·`llm-d.ai/role`=`prefill|decode`(telemetry `serving_role`·EPP 필터 입력).
 - 인자(`args::serve_role`): 두 역할이 모델·`block-size`·dtype·`--speculative-config`·`--served-model-name` 등 공통 플래그를 동일하게 갖고(extraArgs로 덮어쓰기 거절), 역할별로 병렬화(prefill PP / decode DP+`--enable-expert-parallel`)·`maxNumSeqs`·포트(prefill 8000, decode vLLM 8200 + 8000은 routing sidecar)·`kv-transfer-config`(`RblnNixlConnector`, `kv_buffer_device: rbln`)가 갈린다. LMCache(`offload.tier != none`)는 prefill에만 `MultiConnector`로 결합하고 decode에는 LMCache 환경·`gpu-memory-utilization` 기본값을 주지 않는다.
-- DRA: 역할 claim에 NPU와 dranet RoCE NIC(`deviceClassName dranet`, `dra.net/rdma == true`) 요청 + NUMA `matchAttribute`.
+- DRA: 역할 claim에 NPU와 dranet RoCE NIC(`deviceClassName dranet`, `dra.net/rdma == true`) 요청 + NUMA `matchAttribute`. `nicsPerPod >= 2`이면 NIC에 `distinctAttribute: resource.kubernetes.io/pcieRoot`.
 - 검증(`validate_disaggregation`): CR13+vllm+task chat만, 최상위 병렬화·`maxNumSeqs`·`replicas`는 비움(역할별로 지정), `blockSize` 필수, prefill `maxNumSeqs >= pipeline`, PP·DP 배타, decode DP는 `maxNumBatchedTokens % maxNumSeqs == 0`, `expertParallel`은 decode에서 `data > 1`일 때만, 라우터 이미지 필수.
 - 해시: `replicas`는 제외하고 `disaggregation` 전체를 포함 → 레플리카 변경은 Warm-up 없이 반영.
 - 조정: 역할마다 `plan`을 따로 돌려 Warm-up→롤아웃을 독립 진행하고 `plan::merge`로 status를 합친다(최악 단계 대표, `readyReplicas`는 역할 최소값). 라우터 리소스는 `DynamicObject` SSA로 적용한다. 카탈로그 항목에는 `pool_endpoint`(기본 `http://<cr>-gateway-istio.<ns>.svc.cluster.local:80`, `router.endpointUrl`로 재정의)가 들어가 게이트웨이가 풀을 논리 엔드포인트로 쓴다.
@@ -84,11 +85,11 @@
 - 조정 흐름(`auto`): 검증 → 재고 읽기(DRA가 없으면 404 = 빈 재고) → `decide` → 재배치 어노테이션 → 선택으로 렌더·관측 → 현재 선택의 Warm-up 실패면 `decide`로 다음 후보를 고르고 다시 렌더(한 조정 안에서 최대 `MAX_ATTEMPTS`회) → 적용·`status` → 할당 검증·성적표 → 지표. 후보가 없으면 `Pending`(재고 변화를 30s 간격으로 재확인하고 `defrag` 계획), 시도 소진이면 `Degraded`(기존 Deployment 유지).
 - 재배치: `moving`은 새 템플릿 기준 전 replica가 Ready가 될 때까지 유지한다(Deployment `observedGeneration`이 최신이 아니면 Ready 0으로 본다). 이동이 끝나고 Ready가 된 뒤에만 쓰지 않는 claim 템플릿·이전 해시 Warm-up Job을 지운다. 어노테이션 값이 이미 적용된 리비전이면 무시한다.
 - 조각모음은 같은 네임스페이스의 `auto` 모델만 대상으로 하며, 계획은 항상 지표(`defrag_moves_planned`)로 보고하되 어노테이션 쓰기는 ConfigMap `nopsy-placement-specs`의 `defrag.yaml`(`enabled`·`maxMoves`·`minAvailable`)이 있으면 그 값을 우선하고, 없으면 환경변수 `NOPSY_DEFRAG=on`(`NOPSY_DEFRAG_MAX_MOVES` 기본 1, `NOPSY_DEFRAG_MIN_AVAILABLE` 기본 1)을 따른다.
-- Warm-up 측정: `task: chat`이면 Warm-up 스크립트가 `/health` 성공 후 `/v1/completions` 2회(1토큰·65토큰)로 TTFT와 ITL(= (T65−T1)/64)을 재서 `/dev/termination-log`에 `ttft_ms=… itl_ms=…`로 쓴다(측정 실패는 Warm-up 실패가 아니다). operator는 Job Pod 종료 메시지를 읽는다. 이미지에 `curl`·`awk`가 필요하다.
+- Warm-up 측정: `task: chat`이면 Warm-up 스크립트가 `/v1/models` 성공 후 `/v1/completions` 2회(1토큰·65토큰)로 TTFT와 ITL(= (T65−T1)/64)을 재서 `/dev/termination-log`에 `ttft_ms=… itl_ms=…`로 쓴다(측정 실패는 Warm-up 실패가 아니다). operator는 Job Pod 종료 메시지를 읽는다. 이미지에 `curl`·`awk`가 필요하다.
 
 ## 가정·한계
 
-- Warm-up `Job`은 서빙과 같은 이미지·인자로 서버를 띄워 `/health`가 응답하면(= 컴파일·warm-up 완료) 서버를 종료하고 성공 종료한다.
+- Warm-up `Job`은 서빙과 같은 이미지·인자로 서버를 띄워 `/v1/models`가 응답하면(= 컴파일·warm-up 완료) 서버를 종료하고 성공 종료한다. 서빙 Deployment는 startup/readiness `/v1/models`(startup 10s×720=2시간, `progressDeadlineSeconds` 7200), liveness `/health`.
 - `audio_transcription`은 `vllm-rbln[audio]` 이미지를 요구하지만 operator는 이미지 내용을 검사하지 않는다(샘플은 `audio` 태그 이미지를 사용).
 - `rds` 티어의 `/dev/rblnfs*`는 RCNS가 Pod에 제공한다고 가정하고 `initContainer`는 존재만 확인한다.
 
@@ -112,4 +113,4 @@ NOPSY_TEST_KUBE_CONTEXT=kind-nopsy-test cargo test -p nopsy-operator --test kind
 # kind에는 RWX StorageClass가 없어 compile-cache PVC는 Pending이 정상이다.
 ```
 
-골든 입력은 `deploy/k8s/base/samples/*.yaml`(태스크별 샘플 6종)과 `tests/fixtures/*.yaml`(RDS 등 테스트 전용)이다.
+골든 입력은 `deploy/k8s/base/samples/*.yaml`(태스크·제품별 샘플)과 `tests/fixtures/*.yaml`(RDS 등 테스트 전용)이다.

@@ -162,6 +162,31 @@
 - **범위 밖**: 실제 K3s 노드 NFS export·NAS·NPU Warm-up Bound 스모크(실장비). PVC 용량 확장, 실패 Warm-up 재시도, 캐시 GC.
 - **구현 결과 (2026-12)**: SETUP §1.1·ARCHITECTURE §3.6·operator DESIGN에 1노드 로컬 NFS·2노드 이상 NAS 절차를 넣었다. 렌더 테스트로 PVC `ReadWriteMany`·storageClassName 전달·`/cache` 읽기·쓰기 마운트를 고정했고, kind에서 샘플 CR의 compile-cache PVC가 `ReadWriteMany`·`Pending`임을 확인했다. 실제 K3s Bound 스모크는 SETUP §8 미검증에 남긴다.
 
+### 후속. RBLN SDK 0.12.1 문서 정합
+목표: `docs/` 및 docs.rbln.ai 0.12.1과 어긋난 서빙 인자·검증·P/D·프로브·헬스 판정을 맞춘다. 계약은 ARCHITECTURE.md §1.1·§1.6·§3.5·§3.10.
+
+- **결정 사항**:
+  - `--rbln-num-devices-per-local-rank`는 `transformers`에만 넣는다. `vllm`은 이 플래그를 넣지 않고, DRA/CDI가 할당한 장치를 엔진 기본 선택(`RBLN_VISIBLE_DEVICES`)에 맡긴다. 렌더 시점에 물리 `--device-ids`를 알 수 없다.
+  - Llama-3.3-70B 샘플은 공식 레시피대로 ATOM `transformers`·칩 16개로 바꾼다. CR13 집계 `vllm` 샘플은 MiniMax-M2.7 집계 CR을 추가한다.
+  - LMCache를 쓰는 Pod에는 `PYTHONHASHSEED=0`과 `LMCACHE_CHUNK_SIZE=<blockSize>`를 넣는다.
+  - `audio_transcription`은 `transformers`만 허용한다.
+  - `transformers`의 `subBlockSize`는 `<= blockSize`를 허용하고, `vllm`은 문서대로 `< blockSize`를 유지한다.
+  - P/D NIXL 사이드 채널 기본 포트는 prefill `5559`, decode `5659`다. DP rank `+2` 오프셋은 엔진이 맡는다.
+  - P/D에서 NIC가 2개 이상이면 `distinctAttribute: resource.kubernetes.io/pcieRoot`를 넣는다.
+  - 기동·준비 프로브는 `/v1/models`, startup 예산은 2시간, `progressDeadlineSeconds`는 같은 값, liveness는 `/health`다. Warm-up도 `/v1/models`가 응답할 때까지 기다린다.
+  - `rbln_npu_health == 1`은 공식 지표에서 BUSY를 포함하므로 서킷을 열지 않는다. `P10`은 ATOM에서만 스로틀로 보고, CR13 `P10`은 온도가 임계 이상일 때만 `DEGRADED`다.
+  - 범위 밖(이전 결정 유지): 가중치/캐시 볼륨 분리, `fsGroup`, `VLLM_ENGINE_READY_TIMEOUT_S`, RSMD `rbln_smd_v1.proto` 교체, `--profiler-config` torch 병합.
+
+- **Step D.1 계약·런북**: ARCHITECTURE §1.6·§3.5·§3.10, operator·common DESIGN, SETUP, MARKETING에 위 매핑을 반영한다.
+  - **Verify**: CR13 `vllm` 장치 인자, LMCache 환경, STT `transformers`, P/D 포트·NIC distinct, 프로브 경로·2시간 예산, 헬스 판정이 문서와 같다.
+- **Step D.2 검증·렌더**: `vllm` 경로에서 `--rbln-num-devices-per-local-rank` 부재, LMCache `PYTHONHASHSEED`·`LMCACHE_CHUNK_SIZE`, STT `vllm` 거절, `transformers` `subBlockSize == blockSize` 허용, P/D 포트 5559/5659, NIC 2개 distinct pcieRoot, 프로브 `/v1/models`·liveness `/health`·`progressDeadlineSeconds: 7200`을 테스트로 고정한다.
+  - **Verify**: `cargo test -p nopsy-operator --lib --test render` 통과, 샘플 CR 전부 검증·렌더.
+- **Step D.3 헬스**: `classify`가 `health == 1`로 차단하지 않고, ATOM `P10`은 감쇠, CR13 저온 `P10`은 정상으로 둔다.
+  - **Verify**: `cargo test -p nopsy-common --lib health` 통과.
+
+- **범위 밖**: 실제 NPU에서 `--device-ids` 생략 기동, RoCE handshake, Cold Compile 2시간 실측.
+- **구현 결과 (2026-12)**: `vllm` 경로에서 `--rbln-num-devices-per-local-rank`를 빼고, LMCache에 `PYTHONHASHSEED=0`·`LMCACHE_CHUNK_SIZE`를 넣었다. STT는 `transformers`만 허용하고, `transformers` `subBlockSize == blockSize`를 허용한다. P/D 사이드 채널은 5559/5659, NIC 2개 이상이면 pcieRoot distinct, 프로브는 `/v1/models`·liveness `/health`·`progressDeadlineSeconds` 7200이다. `health==1`은 서킷을 열지 않고, CR13 저온 `P10`은 정상으로 둔다. Llama 샘플은 ATOM 레시피로 바꾸고 MiniMax 집계 CR13 `vllm` 샘플을 추가했다. `cargo fmt`·`clippy -D warnings`·`cargo test --workspace` 통과.
+
 ---
 
 ## 3. 미결정 및 추후 확장 항목 (Open & Deferred Items)

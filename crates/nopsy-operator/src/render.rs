@@ -40,8 +40,11 @@ pub const CATALOG_CONFIGMAP: &str = "nopsy-model-catalog";
 /// Warm-up Job 라벨(앞 16자)·Deployment Pod 템플릿 어노테이션(전체)에 기록하는 `observedSpecHash` 키.
 pub const HASH_KEY: &str = "nopsy.ai/spec-hash";
 
-/// Cold Compile을 견디는 기동 프로브: 10s × 360 = 최대 1시간.
-const STARTUP_FAILURE_THRESHOLD: i32 = 360;
+/// Cold Compile을 견디는 기동 프로브: 10s × 720 = 최대 2시간.
+const STARTUP_FAILURE_THRESHOLD: i32 = 720;
+const STARTUP_BUDGET_SECS: i32 = 7200;
+const READY_PATH: &str = "/v1/models";
+const LIVE_PATH: &str = "/health";
 
 /// 하나의 Deployment 단위: 에이전트(`agg`) 1개 또는 P/D의 prefill·decode 각 1개.
 #[derive(Debug, Clone)]
@@ -103,7 +106,7 @@ pub struct Placed<'a> {
     pub moving: bool,
 }
 
-/// Warm-up 컨테이너 스크립트: 서버를 띄워 `/health`가 응답하면(컴파일·warm-up 완료) 서버를 종료하고 성공으로 끝낸다.
+/// Warm-up 컨테이너 스크립트: 서버를 띄워 `/v1/models`가 응답하면(컴파일·warm-up 완료) 서버를 종료하고 성공으로 끝낸다.
 /// `measure_model`이 있으면 종료 전에 짧은 요청 2회로 TTFT·토큰 간 지연을 재서 종료 메시지(`/dev/termination-log`)에 남긴다
 /// (측정 실패는 Warm-up 실패가 아니다).
 fn warmup_script(port: u16, measure_model: Option<&str>) -> String {
@@ -124,7 +127,7 @@ http://127.0.0.1:{port}/v1/completions"
     });
     format!(
         "vllm \"$@\" & pid=$!; \
-until curl -sf http://127.0.0.1:{port}/health >/dev/null; do \
+until curl -sf http://127.0.0.1:{port}/v1/models >/dev/null; do \
 kill -0 $pid 2>/dev/null || {{ wait $pid; exit 1; }}; sleep 5; done; \
 {measure}kill $pid; wait $pid; exit 0"
     )
@@ -227,8 +230,9 @@ fn pod_spec(c: &Ctx, warmup: bool) -> PodSpec {
                 ..VolumeMount::default()
             },
         ]),
-        startup_probe: (!warmup).then(|| health_probe(port, 10, STARTUP_FAILURE_THRESHOLD)),
-        readiness_probe: (!warmup).then(|| health_probe(port, 10, 3)),
+        startup_probe: (!warmup).then(|| http_probe(port, 10, STARTUP_FAILURE_THRESHOLD, READY_PATH)),
+        readiness_probe: (!warmup).then(|| http_probe(port, 10, 3, READY_PATH)),
+        liveness_probe: (!warmup).then(|| http_probe(port, 10, 3, LIVE_PATH)),
         ..Container::default()
     };
     // RDS(lmcache-rbln)는 agg 또는 P/D의 prefill에만 쓴다.
@@ -330,10 +334,10 @@ fn pod_spec(c: &Ctx, warmup: bool) -> PodSpec {
     }
 }
 
-fn health_probe(port: u16, period: i32, failures: i32) -> Probe {
+fn http_probe(port: u16, period: i32, failures: i32, path: &str) -> Probe {
     Probe {
         http_get: Some(HTTPGetAction {
-            path: Some("/health".into()),
+            path: Some(path.into()),
             port: IntOrString::Int(i32::from(port)),
             ..HTTPGetAction::default()
         }),
@@ -410,6 +414,14 @@ fn claim_template(c: &Ctx, meta: ObjectMeta) -> ResourceClaimTemplate {
             constraints.push(DeviceConstraint {
                 requests: Some(vec!["npu".into(), "nic".into()]),
                 match_attribute: Some(NUMA_NODE_ATTR.into()),
+                ..DeviceConstraint::default()
+            });
+        }
+        if d.rdma.nics_per_pod >= 2 {
+            // 서로 다른 물리 NIC(다른 PCIe 루트)를 고른다.
+            constraints.push(DeviceConstraint {
+                requests: Some(vec!["nic".into()]),
+                distinct_attribute: Some(PCIE_ROOT_ATTR.into()),
                 ..DeviceConstraint::default()
             });
         }
@@ -569,6 +581,7 @@ pub fn render_with(nm: &NopsyModel, placed: Option<&Placed>) -> Result<Rendered,
                     match_labels: Some(selector.clone()),
                     ..LabelSelector::default()
                 },
+                progress_deadline_seconds: Some(STARTUP_BUDGET_SECS),
                 strategy: Some(DeploymentStrategy {
                     type_: Some("RollingUpdate".into()),
                     rolling_update: Some(RollingUpdateDeployment {

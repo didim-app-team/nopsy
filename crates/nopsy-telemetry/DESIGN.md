@@ -25,7 +25,7 @@ vLLM /metrics ─► VllmSource ─┘
 
 ## 결정
 
-- 판정 로직(`classify`, `RecoveryMachine`)과 스냅샷 스키마는 `gateway`와 공유하므로 `nopsy-common::health`에 있다.
+- 판정 로직(`classify`, `RecoveryMachine`)과 스냅샷 스키마는 `gateway`와 공유하므로 `nopsy-common::health`에 있다. `classify`는 장치 목록·큐 대기·설정과 함께 제품명(`npu_product`)을 받는다.
 - 장치 → 제품명은 `dev_id` 매핑 테이블(기본값은 `rbln-metrics-exporter`의 `1220/1221→RBLN-CA22`, `1250→RBLN-CA25` 등, 설정으로 확장; Rebel100 값은 실장비 확인 전 `unknown`).
 - 메모리는 RSMD가 GB 단위 `float`이므로 `GiB`로 간주해 바이트로 환산한다.
 - vLLM `/metrics` 조회 실패는 하드웨어 문제가 아니므로 큐·KV 값을 `0`으로 두고 경고만 남긴다(Not Ready Pod는 애초에 게시하지 않음).

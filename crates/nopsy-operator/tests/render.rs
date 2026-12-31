@@ -120,6 +120,48 @@ fn warmup_job_and_deployment_share_image_args_and_env() {
 }
 
 #[test]
+fn serving_probes_and_progress_deadline_follow_sdk_docs() {
+    let r = by_name("exaone-3-5-32b");
+    let d = &pod_of_deploy(&r).containers[0];
+    let path =
+        |p: &k8s_openapi::api::core::v1::Probe| p.http_get.as_ref().and_then(|h| h.path.clone()).unwrap_or_default();
+    assert_eq!(path(d.startup_probe.as_ref().unwrap()), "/v1/models");
+    assert_eq!(d.startup_probe.as_ref().unwrap().failure_threshold, Some(720));
+    assert_eq!(path(d.readiness_probe.as_ref().unwrap()), "/v1/models");
+    assert_eq!(path(d.liveness_probe.as_ref().unwrap()), "/health");
+    assert_eq!(
+        r.units[0].deployment.spec.as_ref().unwrap().progress_deadline_seconds,
+        Some(7200)
+    );
+    let warm = pod_of_job(&r).containers[0].command.as_ref().unwrap().join(" ");
+    assert!(warm.contains("/v1/models"), "{warm}");
+}
+
+#[test]
+fn pd_nics_require_distinct_pcie_root() {
+    let r = pd();
+    for u in &r.units {
+        let constraints = u
+            .claim
+            .spec
+            .spec
+            .devices
+            .as_ref()
+            .unwrap()
+            .constraints
+            .as_ref()
+            .unwrap();
+        assert!(
+            constraints.iter().any(|c| {
+                c.distinct_attribute.as_deref() == Some("resource.kubernetes.io/pcieRoot")
+                    && c.requests.as_ref().is_some_and(|q| q.iter().any(|n| n == "nic"))
+            }),
+            "{constraints:?}"
+        );
+    }
+}
+
+#[test]
 fn ownership_naming_and_labels() {
     let r = by_name("exaone-3-5-32b");
     let owner = |m: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta| {

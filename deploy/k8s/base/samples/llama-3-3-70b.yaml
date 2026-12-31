@@ -1,4 +1,5 @@
-# Rebel100(RBLN-CR13) `vllm` LLM: 카드 4장 텐서 병렬, FP8 KV, LMCache CPU 오프로딩.
+# ATOM(RBLN-CA25) Llama-3.3-70B: 공식 레시피(transformers, 칩 16개, block 16384, max-model-len 131072, max-num-seqs 1).
+# CA25는 카드당 칩 4개라 16칩은 카드 4장이다. 같은 PCIe 루트를 강제하지 않는다.
 apiVersion: nopsy.ai/v1alpha1
 kind: NopsyModel
 metadata:
@@ -9,19 +10,11 @@ spec:
   source: { hfId: meta-llama/Llama-3.3-70B-Instruct, revision: 0123456789abcdef0123456789abcdef01234567 }
   task: chat
   image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
-  npu: { product: RBLN-CR13, devicesPerReplica: 4, samePcieRoot: true }
+  npu: { product: RBLN-CA25, devicesPerReplica: 16 }
   replicas: 1
-  resources: { memoryGb: 128 }
   engine:
-    modelImpl: vllm
-    maxModelLen: 16384
-    blockSize: 1024
-    maxNumBatchedTokens: 512
-    maxNumSeqs: 8
-    parallelism: { tensor: 4 }
-    kvCache:
-      dtype: fp8
-      prefixCaching: true
-      subBlockSize: 256
-      offload: { tier: cpu, cpuMaxGb: 32 }
+    modelImpl: transformers
+    maxModelLen: 131072
+    blockSize: 16384
+    maxNumSeqs: 1
   compileCache: { storageClassName: rwx, size: 300Gi }

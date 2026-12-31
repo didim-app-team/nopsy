@@ -1,0 +1,24 @@
+# Rebel100(RBLN-CR13) MiniMax-M2.7 집계 vllm: 카드 4장 DP4, FP8 KV.
+# 공식 집계 레시피의 expert parallel은 집계 CR에서 아직 지원하지 않아 생략한다.
+apiVersion: nopsy.ai/v1alpha1
+kind: NopsyModel
+metadata:
+  name: minimax-m2-7-agg
+  namespace: nopsy-serving
+spec:
+  servedModelName: minimax-m2.7-agg
+  source: { hfId: MiniMaxAI/MiniMax-M2.7, revision: 0123456789abcdef0123456789abcdef01234567 }
+  task: chat
+  modalities: [text]
+  image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+  npu: { product: RBLN-CR13, devicesPerReplica: 4 }
+  replicas: 1
+  engine:
+    modelImpl: vllm
+    maxModelLen: 204800
+    blockSize: 4096
+    maxNumBatchedTokens: 512
+    maxNumSeqs: 1
+    parallelism: { data: 4 }
+    kvCache: { dtype: fp8 }
+  compileCache: { storageClassName: rwx, size: 500Gi }

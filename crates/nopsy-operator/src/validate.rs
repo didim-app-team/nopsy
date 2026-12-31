@@ -72,6 +72,9 @@ pub fn validate(spec: &NopsyModelSpec) -> Result<(), Vec<String>> {
     if pooling && eng.model_impl == Some(ModelImpl::Vllm) {
         e.push("embedding/rerank tasks require modelImpl transformers (--runner pooling)".into());
     }
+    if spec.task == TaskKind::AudioTranscription && imp == ModelImpl::Vllm {
+        e.push("audio_transcription requires modelImpl transformers (Whisper is encoder-decoder)".into());
+    }
     let par = eng.parallelism;
     let devices = spec.npu.devices_per_replica;
     if product.is_atom() {
@@ -161,12 +164,22 @@ pub fn validate(spec: &NopsyModelSpec) -> Result<(), Vec<String>> {
     if kv.prefix_caching
         && let Some(sub) = kv.sub_block_size
     {
-        if let Some(b) = block
-            && (sub == 0 || sub >= b || !b.is_multiple_of(sub))
-        {
-            e.push(format!(
-                "kvCache.subBlockSize ({sub}) must be smaller than blockSize ({b}) and divide it"
-            ));
+        if let Some(b) = block {
+            let over = if imp == ModelImpl::Transformers {
+                sub > b
+            } else {
+                sub >= b
+            };
+            if sub == 0 || over || !b.is_multiple_of(sub) {
+                let rel = if imp == ModelImpl::Transformers {
+                    "at most"
+                } else {
+                    "smaller than"
+                };
+                e.push(format!(
+                    "kvCache.subBlockSize ({sub}) must be {rel} blockSize ({b}) and divide it"
+                ));
+            }
         }
         match (imp, eng.max_num_batched_tokens) {
             (ModelImpl::Vllm, Some(m)) if sub > m => {
@@ -458,8 +471,8 @@ compileCache: { storageClassName: rwx, size: 200Gi }
     }
 
     const CR13_VLLM: &str = r#"
-servedModelName: llama-3.3-70b
-source: { hfId: meta-llama/Llama-3.3-70B-Instruct }
+servedModelName: minimax-m2.7
+source: { hfId: MiniMaxAI/MiniMax-M2.7 }
 task: chat
 image: img:0.12.1
 npu: { product: RBLN-CR13, devicesPerReplica: 4, samePcieRoot: true }
@@ -549,6 +562,15 @@ compileCache: { size: 100Gi }
             .replace("  kvCache: { prefixCaching: true, subBlockSize: 512 }\n", "");
         validate(&spec(&stt)).unwrap();
         assert!(errs(&spec(&stt.replace("modalities: [audio]", "modalities: [text]"))).contains("audio"));
+        let cr13_stt = CR13_VLLM
+            .replace("task: chat", "task: audio_transcription\nmodalities: [audio]")
+            .replace("  parallelism: { tensor: 2, pipeline: 2 }\n", "")
+            .replace("devicesPerReplica: 4", "devicesPerReplica: 1")
+            .replace("maxModelLen: 8192", "maxModelLen: 448")
+            .replace("  blockSize: 1024\n", "")
+            .replace("  kvCache: { prefixCaching: true, subBlockSize: 256 }\n", "");
+        assert!(errs(&spec(&cr13_stt)).contains("transformers"));
+        validate(&spec(&cr13_stt.replace("modelImpl: vllm", "modelImpl: transformers"))).unwrap();
         assert!(errs(&with(ATOM_CHAT, "task: chat", "task: chat\nmodalities: [image]")).contains("text"));
         // mmLimits는 image 모달리티 모델만.
         let mm = "  mmLimits: { maxImages: 4, maxImageBytes: 10485760, maxPixels: 4194304 }\n";
@@ -582,8 +604,9 @@ compileCache: { size: 100Gi }
 
     #[test]
     fn sub_block_rules() {
-        // subBlockSize < blockSize 이고 약수
-        assert!(errs(&with(ATOM_CHAT, "subBlockSize: 512", "subBlockSize: 16384")).contains("subBlockSize"));
+        // transformers: subBlockSize <= blockSize 이고 약수. vllm: subBlockSize < blockSize.
+        validate(&with(ATOM_CHAT, "subBlockSize: 512", "subBlockSize: 16384")).unwrap();
+        assert!(errs(&with(ATOM_CHAT, "subBlockSize: 512", "subBlockSize: 32768")).contains("subBlockSize"));
         assert!(errs(&with(ATOM_CHAT, "subBlockSize: 512", "subBlockSize: 1000")).contains("subBlockSize"));
         // transformers: sub >= maxNumBatchedTokens && sub % mnbt == 0
         assert!(errs(&with(ATOM_CHAT, "subBlockSize: 512", "subBlockSize: 256")).contains("maxNumBatchedTokens"));

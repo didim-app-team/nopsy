@@ -71,8 +71,8 @@
 
 노드마다 RSMD gRPC와 Kubelet PodResources를 결합해 **어느 Pod가 어느 카드를 쓰는지**까지 추적하고, 판정은 **서빙 엔드포인트(Pod) 단위**로 합니다. 같은 노드의 다른 Pod는 영향을 받지 않습니다.
 
-- 열 스로틀링(`P6`/`P10`)이나 하트비트 지연 → 가중치 감쇠(`DEGRADED`)
-- 시스템 Abort·Hang(`P12`), 헬스 이상, `TDR_EVENT`·`CP_EVENT`·`RSD_HARD_RESET`, 하트비트 만료 → 즉시 차단(`CIRCUIT_OPEN`)
+- 열 스로틀링(`P6`, ATOM `P10`, CR13은 고온 `P10`)이나 하트비트 지연 → 가중치 감쇠(`DEGRADED`)
+- 시스템 Abort·Hang(`P12`), 장치 fault, `TDR_EVENT`·`CP_EVENT`·`RSD_HARD_RESET`, 하트비트 만료 → 즉시 차단(`CIRCUIT_OPEN`)
 - 모든 카드가 정상 상태로 **연속 복구된 뒤에만** 트래픽 재개
 - 긴급 이벤트는 Valkey Pub/Sub로 즉시 방송되어 다음 스냅샷을 기다리지 않고 차단됩니다
 

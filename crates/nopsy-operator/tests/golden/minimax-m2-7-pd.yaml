@@ -36,6 +36,9 @@ spec:
         requests:
         - npu
         - nic
+      - distinctAttribute: resource.kubernetes.io/pcieRoot
+        requests:
+        - nic
       requests:
       - exactly:
           allocationMode: ExactCount
@@ -101,8 +104,6 @@ spec:
         - '512'
         - --max-num-seqs
         - '4'
-        - --rbln-num-devices-per-local-rank
-        - '1'
         - --pipeline-parallel-size
         - '4'
         - --enable-prefix-caching
@@ -119,7 +120,7 @@ spec:
         command:
         - /bin/sh
         - -c
-        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8000/v1/models >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
         - vllm-warmup
         env:
         - name: POD_IP
@@ -133,7 +134,7 @@ spec:
         - name: VLLM_NIXL_SIDE_CHANNEL_HOST
           value: $(POD_IP)
         - name: VLLM_NIXL_SIDE_CHANNEL_PORT
-          value: '5600'
+          value: '5559'
         image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
         name: vllm
         ports:
@@ -177,6 +178,7 @@ metadata:
     name: minimax-m2-7
     uid: uid-minimax-m2-7
 spec:
+  progressDeadlineSeconds: 7200
   replicas: 4
   selector:
     matchLabels:
@@ -223,8 +225,6 @@ spec:
         - '512'
         - --max-num-seqs
         - '4'
-        - --rbln-num-devices-per-local-rank
-        - '1'
         - --pipeline-parallel-size
         - '4'
         - --enable-prefix-caching
@@ -252,8 +252,14 @@ spec:
         - name: VLLM_NIXL_SIDE_CHANNEL_HOST
           value: $(POD_IP)
         - name: VLLM_NIXL_SIDE_CHANNEL_PORT
-          value: '5600'
+          value: '5559'
         image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
         name: vllm
         ports:
         - containerPort: 8000
@@ -261,16 +267,16 @@ spec:
         readinessProbe:
           failureThreshold: 3
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8000
           periodSeconds: 10
         resources:
           claims:
           - name: npu
         startupProbe:
-          failureThreshold: 360
+          failureThreshold: 720
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8000
           periodSeconds: 10
         volumeMounts:
@@ -310,6 +316,9 @@ spec:
       - matchAttribute: resource.kubernetes.io/numaNode
         requests:
         - npu
+        - nic
+      - distinctAttribute: resource.kubernetes.io/pcieRoot
+        requests:
         - nic
       requests:
       - exactly:
@@ -376,8 +385,6 @@ spec:
         - '512'
         - --max-num-seqs
         - '1'
-        - --rbln-num-devices-per-local-rank
-        - '1'
         - --data-parallel-size
         - '4'
         - --enable-expert-parallel
@@ -395,7 +402,7 @@ spec:
         command:
         - /bin/sh
         - -c
-        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8200/health >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
+        - vllm "$@" & pid=$!; until curl -sf http://127.0.0.1:8200/v1/models >/dev/null; do kill -0 $pid 2>/dev/null || { wait $pid; exit 1; }; sleep 5; done; kill $pid; wait $pid; exit 0
         - vllm-warmup
         env:
         - name: POD_IP
@@ -409,7 +416,7 @@ spec:
         - name: VLLM_NIXL_SIDE_CHANNEL_HOST
           value: $(POD_IP)
         - name: VLLM_NIXL_SIDE_CHANNEL_PORT
-          value: '5600'
+          value: '5659'
         image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
         name: vllm
         ports:
@@ -453,6 +460,7 @@ metadata:
     name: minimax-m2-7
     uid: uid-minimax-m2-7
 spec:
+  progressDeadlineSeconds: 7200
   replicas: 4
   selector:
     matchLabels:
@@ -499,8 +507,6 @@ spec:
         - '512'
         - --max-num-seqs
         - '1'
-        - --rbln-num-devices-per-local-rank
-        - '1'
         - --data-parallel-size
         - '4'
         - --enable-expert-parallel
@@ -529,8 +535,14 @@ spec:
         - name: VLLM_NIXL_SIDE_CHANNEL_HOST
           value: $(POD_IP)
         - name: VLLM_NIXL_SIDE_CHANNEL_PORT
-          value: '5600'
+          value: '5659'
         image: repo.rebellions.ai/rebellions/rbln-serve:0.12.1
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /health
+            port: 8200
+          periodSeconds: 10
         name: vllm
         ports:
         - containerPort: 8200
@@ -538,16 +550,16 @@ spec:
         readinessProbe:
           failureThreshold: 3
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8200
           periodSeconds: 10
         resources:
           claims:
           - name: npu
         startupProbe:
-          failureThreshold: 360
+          failureThreshold: 720
           httpGet:
-            path: /health
+            path: /v1/models
             port: 8200
           periodSeconds: 10
         volumeMounts:

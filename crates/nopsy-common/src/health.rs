@@ -67,9 +67,9 @@ pub struct AllocatedDevice {
     pub name: String,
     pub uuid: String,
     pub status: DeviceStatus,
-    /// 0 = active, 1 = inactive. RSMD가 제공하지 않으면 `None`.
+    /// 공식 지표: `READY=0`, `BUSY` 포함 나머지 `1`. 차단 조건으로 쓰지 않는다. 없으면 `None`.
     pub rbln_npu_health: Option<u8>,
-    /// `P2`/`P4`/`P14`(정상), `P6`/`P10`(Throttling), `P12`(Abort/Hang). 없으면 `None`.
+    /// `P2`/`P4`/`P14`(정상), `P6`(Throttling), ATOM `P10`(Throttling), CR13 `P10`(유휴 또는 스로틀), ATOM `P12`(Abort/Hang). 없으면 `None`.
     pub p_state: Option<String>,
     pub temperature_c: f32,
     pub power_watt: f32,
@@ -120,25 +120,30 @@ const FAULT_EVENTS: [&str; 3] = ["TDR_EVENT", "CP_EVENT", "RSD_HARD_RESET"];
 fn device_open(d: &AllocatedDevice) -> bool {
     matches!(d.status, DeviceStatus::Fault | DeviceStatus::NotFound)
         || d.p_state.as_deref() == Some("P12")
-        || d.rbln_npu_health == Some(1)
         || d.last_fault_event.as_deref().is_some_and(|e| FAULT_EVENTS.contains(&e))
 }
 
-fn device_degraded(d: &AllocatedDevice, cfg: &ClassifyConfig) -> bool {
+fn device_degraded(d: &AllocatedDevice, cfg: &ClassifyConfig, product: &str) -> bool {
     match d.p_state.as_deref() {
-        Some("P6" | "P10") => true,
+        Some("P6") => true,
+        // CR13 P10은 유휴일 수 있어 고온일 때만 스로틀로 본다. ATOM P10은 Thermal Throttling.
+        Some("P10") if product.contains("CR13") => d.temperature_c >= cfg.throttle_temp_c,
+        Some("P10") => true,
         Some(_) => false,
         None => d.temperature_c >= cfg.throttle_temp_c,
     }
 }
 
 /// 한 시점의 즉시 판정. 복구 지연은 `RecoveryMachine`이 담당한다.
-pub fn classify(devices: &[AllocatedDevice], queue_waiting: u32, cfg: &ClassifyConfig) -> RoutingState {
+/// `rbln_npu_health == 1`은 BUSY를 포함하므로 차단에 쓰지 않는다.
+pub fn classify(devices: &[AllocatedDevice], queue_waiting: u32, cfg: &ClassifyConfig, product: &str) -> RoutingState {
     if devices.iter().any(device_open) {
         return RoutingState::CircuitOpen;
     }
     // 할당 디바이스를 식별하지 못한 Pod는 차단하지 않고 감쇠한다.
-    if devices.is_empty() || queue_waiting > cfg.queue_soft_threshold || devices.iter().any(|d| device_degraded(d, cfg))
+    if devices.is_empty()
+        || queue_waiting > cfg.queue_soft_threshold
+        || devices.iter().any(|d| device_degraded(d, cfg, product))
     {
         return RoutingState::Degraded;
     }
@@ -219,7 +224,10 @@ mod tests {
 
     #[test]
     fn healthy_when_all_devices_nominal() {
-        assert_eq!(classify(&[dev("a"), dev("b")], 0, &cfg()), RoutingState::Healthy);
+        assert_eq!(
+            classify(&[dev("a"), dev("b")], 0, &cfg(), "RBLN-CA25"),
+            RoutingState::Healthy
+        );
         assert_eq!(RoutingState::Healthy.weight_multiplier(), 1.0);
     }
 
@@ -227,9 +235,19 @@ mod tests {
     fn throttling_or_queue_pressure_degrades() {
         let mut d = dev("a");
         d.p_state = Some("P10".into());
-        assert_eq!(classify(&[dev("b"), d], 0, &cfg()), RoutingState::Degraded);
-        assert_eq!(classify(&[dev("a")], 33, &cfg()), RoutingState::Degraded);
+        assert_eq!(classify(&[dev("b"), d], 0, &cfg(), "RBLN-CA25"), RoutingState::Degraded);
+        assert_eq!(classify(&[dev("a")], 33, &cfg(), "RBLN-CA25"), RoutingState::Degraded);
         assert_eq!(RoutingState::Degraded.weight_multiplier(), 0.25);
+    }
+
+    #[test]
+    fn cr13_idle_p10_stays_healthy_until_hot() {
+        let mut d = dev("a");
+        d.p_state = Some("P10".into());
+        d.temperature_c = 40.0;
+        assert_eq!(classify(&[d.clone()], 0, &cfg(), "RBLN-CR13"), RoutingState::Healthy);
+        d.temperature_c = 90.0;
+        assert_eq!(classify(&[d], 0, &cfg(), "RBLN-CR13"), RoutingState::Degraded);
     }
 
     #[test]
@@ -244,9 +262,17 @@ mod tests {
         health.rbln_npu_health = Some(1);
         let mut tdr = dev("a");
         tdr.last_fault_event = Some("TDR_EVENT".into());
-        for d in [p12, fault, missing, health, tdr] {
-            assert_eq!(classify(&[dev("ok"), d], 0, &cfg()), RoutingState::CircuitOpen);
+        for d in [p12, fault, missing, tdr] {
+            assert_eq!(
+                classify(&[dev("ok"), d], 0, &cfg(), "RBLN-CA25"),
+                RoutingState::CircuitOpen
+            );
         }
+        assert_eq!(
+            classify(&[dev("ok"), health], 0, &cfg(), "RBLN-CA25"),
+            RoutingState::Healthy,
+            "BUSY도 health=1이므로 차단하지 않는다"
+        );
         assert_eq!(RoutingState::CircuitOpen.weight_multiplier(), 0.0);
     }
 
@@ -256,14 +282,14 @@ mod tests {
         hot.p_state = None;
         hot.rbln_npu_health = None;
         hot.temperature_c = 90.0;
-        assert_eq!(classify(&[hot.clone()], 0, &cfg()), RoutingState::Degraded);
+        assert_eq!(classify(&[hot.clone()], 0, &cfg(), "RBLN-CA25"), RoutingState::Degraded);
         hot.temperature_c = 70.0;
-        assert_eq!(classify(&[hot], 0, &cfg()), RoutingState::Healthy);
+        assert_eq!(classify(&[hot], 0, &cfg(), "RBLN-CA25"), RoutingState::Healthy);
     }
 
     #[test]
     fn pod_without_devices_is_degraded_not_open() {
-        assert_eq!(classify(&[], 0, &cfg()), RoutingState::Degraded);
+        assert_eq!(classify(&[], 0, &cfg(), "RBLN-CA25"), RoutingState::Degraded);
     }
 
     #[test]

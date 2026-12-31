@@ -182,7 +182,7 @@ impl Collector {
             };
 
             let endpoint_id = pod.name.clone();
-            let instant = classify(&devices, stats.queue_waiting, &self.cfg.classify);
+            let instant = classify(&devices, stats.queue_waiting, &self.cfg.classify, &product);
             let state = self.machines.entry(endpoint_id.clone()).or_default().observe(instant);
             seen.insert(endpoint_id.clone());
 
