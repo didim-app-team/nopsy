@@ -1,3 +1,17 @@
+# OS
+.DS_Store
+Thumbs.db
+
+# Secrets / local env
+.env
+.env.*
+!.env.example
+
+# Logs & caches
+*.log
+.cache/
+.turbo/
+
 target/
 *.pem
 frontend/node_modules/
