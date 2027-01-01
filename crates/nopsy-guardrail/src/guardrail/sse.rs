@@ -205,14 +205,11 @@ fn merge_chunk(a: GuardrailAction, c: &nopsy_common::FilterChunk) -> GuardrailAc
 }
 
 /// 업스트림 SSE 바이트 스트림에 출력 가드를 적용한다. 종료 시 최종 판정을 `on_done`으로 알린다.
-pub fn guard_stream<S, F>(
-    stream: S,
-    guard: Arc<dyn OutputGuard>,
-    on_done: F,
-) -> impl Stream<Item = reqwest::Result<Bytes>>
+pub fn guard_stream<S, F, E>(stream: S, guard: Arc<dyn OutputGuard>, on_done: F) -> impl Stream<Item = Result<Bytes, E>>
 where
-    S: Stream<Item = reqwest::Result<Bytes>>,
+    S: Stream<Item = Result<Bytes, E>>,
     F: FnOnce(GuardrailAction) + Send + 'static,
+    E: Send + 'static,
 {
     let g = Arc::new(Mutex::new(SseGuard::new(guard)));
     let tail = g.clone();
@@ -227,7 +224,7 @@ where
             }
             Ok(lines)
         }))
-        .map_ok(|lines| futures::stream::iter(lines.into_iter().map(Ok::<_, reqwest::Error>)))
+        .map_ok(|lines| futures::stream::iter(lines.into_iter().map(Ok::<_, E>)))
         .try_flatten()
 }
 
@@ -250,6 +247,7 @@ mod tests {
             audio_bytes: None,
             tenant_id: "t".into(),
             route_hint: None,
+            vault_roundtrip: true,
         };
         let v = g.check_input(&mut r).await;
         let tok = r.body["messages"][0]["content"].as_str().unwrap().to_string();
@@ -364,7 +362,7 @@ mod tests {
         let seen = Arc::new(Mutex::new(None));
         let s2 = seen.clone();
         let wire = frame("x 010-1234-5678 ", Some("stop"));
-        let up = futures::stream::iter(vec![Ok::<_, reqwest::Error>(Bytes::from(wire))]);
+        let up = futures::stream::iter(vec![Ok::<_, std::io::Error>(Bytes::from(wire))]);
         let out: Vec<Bytes> = guard_stream(up, guard, move |a| *s2.lock().unwrap() = Some(a))
             .try_collect()
             .await

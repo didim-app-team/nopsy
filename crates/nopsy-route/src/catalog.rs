@@ -269,6 +269,7 @@ virtual_models:
             audio_bytes: None,
             tenant_id: "ten".into(),
             route_hint: None,
+            vault_roundtrip: true,
         }
     }
 

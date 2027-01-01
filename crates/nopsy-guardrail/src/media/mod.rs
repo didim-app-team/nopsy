@@ -11,8 +11,8 @@ use base64::engine::general_purpose::STANDARD;
 use nopsy_common::MmLimits;
 use serde_json::Value;
 
-use crate::error::ApiError;
 use header::{HeaderError, parse_image_header};
+#[cfg(feature = "media")]
 use ssrf::{HttpsFetcher, ImageFetcher};
 
 /// 모델에 `mm_limits`가 없을 때 쓰는 보수적 기본값(ARCHITECTURE.md §3.7 예시와 동일).
@@ -36,36 +36,10 @@ pub enum MediaError {
     UnsupportedAudio(String),
 }
 
-impl From<MediaError> for ApiError {
-    fn from(e: MediaError) -> Self {
-        use MediaError::*;
-        match e {
-            HostNotAllowed(m) => {
-                ApiError::forbidden_code("image_host_not_allowed", format!("image URL not allowed: {m}"))
-            }
-            BlockedAddress(m) => ApiError::forbidden_code(
-                "image_address_blocked",
-                format!("image host resolves to a blocked address: {m}"),
-            ),
-            InvalidUrl(m) => ApiError::bad_request("invalid_image_url", m),
-            UnsupportedImageType(m) => ApiError::bad_request("unsupported_image_type", m),
-            CorruptImage => ApiError::bad_request("invalid_image", "image header is corrupt or truncated"),
-            TooManyImages { max } => {
-                ApiError::bad_request("too_many_images", format!("at most {max} images per request"))
-            }
-            TooLarge { max } => ApiError::bad_request("image_too_large", format!("image exceeds {max} bytes")),
-            TooManyPixels { max } => {
-                ApiError::bad_request("image_resolution_too_large", format!("image exceeds {max} pixels"))
-            }
-            Fetch(m) => ApiError::bad_request("image_fetch_failed", m),
-            UnsupportedAudio(m) => ApiError::bad_request("unsupported_audio", m),
-        }
-    }
-}
-
 pub struct MediaPolicy {
     /// `https` 원격 이미지를 허용하는 정확히 일치하는 호스트(소문자).
     pub allowed_image_hosts: Vec<String>,
+    #[cfg(feature = "media")]
     pub fetcher: Arc<dyn ImageFetcher>,
 }
 
@@ -73,6 +47,7 @@ impl Default for MediaPolicy {
     fn default() -> Self {
         Self {
             allowed_image_hosts: Vec::new(),
+            #[cfg(feature = "media")]
             fetcher: Arc::new(HttpsFetcher::default()),
         }
     }
@@ -183,6 +158,18 @@ async fn validate_data_uri(uri: String, limits: MmLimits) -> Result<ImageInfo, M
     .map_err(|e| MediaError::Fetch(e.to_string()))?
 }
 
+#[cfg(not(feature = "media"))]
+async fn fetch_and_inline(
+    _policy: &MediaPolicy,
+    _raw: &str,
+    _limits: MmLimits,
+) -> Result<(String, ImageInfo), MediaError> {
+    Err(MediaError::Fetch(
+        "remote image fetch requires the `media` feature".into(),
+    ))
+}
+
+#[cfg(feature = "media")]
 async fn fetch_and_inline(
     policy: &MediaPolicy,
     raw: &str,
@@ -237,7 +224,7 @@ pub async fn validate_images(
     Ok(infos)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 mod tests {
     use super::header::fixtures::*;
     use super::ssrf::ImageFetcher;

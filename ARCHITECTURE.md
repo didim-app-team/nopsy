@@ -19,7 +19,7 @@
 11. **재고 기반·카드 경계 정렬 배치 계약 (M7)**: 자동 배치(`spec.placement.mode: auto`)는 추측이 아니라 클러스터가 게시한 가속기 재고(DRA `ResourceSlice`)와 제품 사양표에만 근거한다. 하나의 RSD 그룹(텐서 병렬 단위)은 같은 카드 안에서 끝나는 배치를 우선하고, 카드를 넘어야 할 때도 노드 경계는 넘지 않는다. 카드 식별 정보를 얻을 수 없으면 카드 정렬을 가정하지 않고 사유를 `status`에 남긴다. 컴파일 전 메모리 적합 판정은 근사치이므로 최종 판정은 Warm-up `Job` 성공 여부로 하며, 수동 지정(`manual`)은 언제나 우선한다. 배치는 계획으로 끝나지 않고 실제 할당·실측과 대조해 `status.placement`에 기록하며(판정은 사용률이 아니라 지연 SLO 준수·KV 한계 근접/선점·Warm-up 측정 대비 열화이며, `tok/s/W` 판정은 RSMD 전력 연동 후속), 재배치(조각모음)는 새 위치가 Ready가 된 뒤에만 기존 Pod를 비우고 모델별 최소 가용 replica를 지킨다.
 12. **관리 평면 비소유 편집 계약 (M8)**: `admin`은 자체 저장소를 두지 않고 기존 정본(키 `Secret`의 `keys.yaml`, `nopsy-routing` `ConfigMap`, `nopsy-placement-specs` `ConfigMap`, `NopsyModel` CR과 그 재배치 어노테이션, `NopsyProfile` CR과 그 워밍업 어노테이션)만 쓰며, 실제 반영은 `gateway` 핫 리로드와 `operator` 조정에 맡긴다. `admin`은 §1.10의 하위 리소스를 만들거나 고치지 않는다. 모든 쓰기는 소비자(`gateway`·`operator`)와 같은 검증 함수를 통과해야 하며 실패 시 쓰지 않는다. `VirtualKey` 시크릿은 발급 응답에서 한 번만 원문을 돌려주고 이후 어디에도(API 응답·로그·감사 기록) 원문·해시를 노출하지 않는다. `admin` 리스너는 공개 인그레스에 두지 않으며(ClusterIP 전용, §1.3) admin 토큰 없이는 조회도 거절한다. 모니터링은 외부 TSDB·디스크 영속 저장소를 두지 않고 `admin` 프로세스 내 **유한 크기 인메모리 링 버퍼**(기본 최근 `30m`, 이벤트 건수 상한 포함)에만 기동 시점부터 상시 수집·보관한다(`admin`은 단일 레플리카로 운용하며 재시작 시 버퍼는 초기화된다; 새 지표 계약을 만들지 않고 §3.5·§3.8·§3.10 지표를 그대로 쓴다). 프로파일 트레이스도 `admin` 디스크에 두지 않고 응답으로 바로 스트리밍한다.
 13. **RBLN Profiler 진단 세션 계약 (M9)**: 평소 서빙 `NopsyModel`에는 profile 필드를 두지 않는다. 진단은 `NopsyProfile` 세션 하나로만 열며, 클러스터의 활성 세션은 하나다. 프로파일 Pod는 대상 모델과 같은 이미지·서빙 인자·컴파일 캐시·병렬화를 쓰고 시작 전에 `RBLN_PROFILER=1`과 `RBLN_PROFILER_DIR`만 추가한다. Warm-up Job과 서빙 Deployment에는 이 값을 넣지 않는다. 녹화는 Ready 이후 측정과 다른 워밍업이 끝난 뒤 `POST /start_profile`부터 `POST /stop_profile`까지이며, 결과 `.pb`는 `stop`이 반환된 뒤에만 받는다. 세션이 끝나면 Pod와 claim을 지우고, replica를 줄였으면 되돌린다. 기본 TTL은 30분이다.
-14. **공유 파이프라인 crate 계약 (계획)**: 가드레일·응답 캐시의 구현 정본은 `nopsy-guardrail`·`nopsy-cache`다. `nopsy-route`는 Nopsy 카탈로그·헬스 라우팅 구현이며 Aura는 소비하지 않는다. trait 정본은 `nopsy-common`이다. `nopsy-gateway`는 세 crate를, Aura LLM Gateway는 `nopsy-guardrail`·`nopsy-cache`와 `nopsy-common` trait을 가져다 빌드하며, 게이트웨이 바이너리를 하나로 합치지 않는다. Aura의 `ModelRouter`·`EndpointRouter`는 Aura가 구현한다. 인증·쿼터·메트릭·Aura `$` 예산·NPU telemetry는 공유하지 않는다. 라우팅은 §1.7대로 `ModelRouter` 다음에 `EndpointRouter`만 수행한다. 클라이언트가 처음 만나는 게이트웨이가 응답 캐시와 PII Vault 왕복을 소유한다. Aura가 앞에 있어도 `nopsy-gateway`는 VirtualKey 인증·토큰 쿼터·입력 가드레일 검사를 생략하지 않는다(§1.3). 그 홉에서 응답 캐시는 Aura만 쓰고 Nopsy 캐시는 끈다. Aura 홉 키는 Vault 가명화·복원과 ML 분류를 생략한다(§1.4). Aura는 테넌트마다 Nopsy VirtualKey를 붙이고, 이미 고른 실제 모델 이름을 넘기면 Nopsy 1단은 그 이름을 그대로 받는다. 홉 키의 `allowed_models`는 그 실제 이름을 허용한다. 매핑이 없는 테넌트는 `403`으로 거절한다. `chat`과 `embeddings`는 같은 홉 규칙을 쓴다. NPU Pod 선택은 Nopsy 2단만 한다. 형태는 §3.13.
+14. **공유 파이프라인 crate 계약**: 가드레일·응답 캐시의 구현 정본은 `nopsy-guardrail`·`nopsy-cache`다. `nopsy-route`는 Nopsy 카탈로그·헬스 라우팅 구현이며 Aura는 소비하지 않는다. trait 정본은 `nopsy-common`이다. `nopsy-gateway`는 세 crate를, Aura LLM Gateway는 `nopsy-guardrail`·`nopsy-cache`와 `nopsy-common` trait을 가져다 빌드하며, 게이트웨이 바이너리를 하나로 합치지 않는다. Aura의 `ModelRouter`·`EndpointRouter`는 Aura가 구현한다. 인증·쿼터·메트릭·Aura `$` 예산·NPU telemetry는 공유하지 않는다. 라우팅은 §1.7대로 `ModelRouter` 다음에 `EndpointRouter`만 수행한다. 클라이언트가 처음 만나는 게이트웨이가 응답 캐시와 PII Vault 왕복을 소유한다. Aura가 앞에 있어도 `nopsy-gateway`는 VirtualKey 인증·토큰 쿼터·입력 가드레일 검사를 생략하지 않는다(§1.3). 그 홉에서 응답 캐시는 Aura만 쓰고 Nopsy 캐시는 끈다. Aura 홉 키는 Vault 가명화·복원과 ML 분류를 생략한다(§1.4). Aura는 테넌트마다 Nopsy VirtualKey를 붙이고, 이미 고른 실제 모델 이름을 넘기면 Nopsy 1단은 그 이름을 그대로 받는다. 홉 키의 `allowed_models`는 그 실제 이름을 허용한다. 매핑이 없는 테넌트는 `403`으로 거절한다. `chat`과 `embeddings`는 같은 홉 규칙을 쓴다. NPU Pod 선택은 Nopsy 2단만 한다. 형태는 §3.13.
 
 ---
 
@@ -30,11 +30,11 @@ Nopsy는 Kubernetes(RBLN Cloud Native Stack, `RCNS` + Dynamic Resource Allocatio
 | 컴포넌트 | 경로 (예정) | 언어 / 런타임 | 책임 경계 |
 |----------|-------------|---------------|-----------|
 | `common` | `crates/nopsy-common/` | Rust 라이브러리 | 컴포넌트 간 공유 도메인 스키마(`CanonicalRequest`[`chat`·`embedding`·`rerank`·`audio_transcription`], `ModelSpec`, `NpuEndpointHealthSnapshot`, `AuditRecord`), 해시 규약, 핵심 플러그인 trait 정의 |
-| `guardrail` (계획) | `crates/nopsy-guardrail/` | Rust 라이브러리 | 입출력 가드레일·미디어 SSRF 검증 구현. `nopsy-gateway`와 Aura LLM Gateway가 공유(§1.14) |
-| `cache` (계획) | `crates/nopsy-cache/` | Rust 라이브러리 | 응답 캐시 정책·Exact/시맨틱 저장 구현. Valkey·`ml-onnx`는 feature(§1.14) |
-| `route` (계획) | `crates/nopsy-route/` | Rust 라이브러리 | Nopsy `ModelRouter`·`EndpointRouter` 구현. NPU 헬스 라우팅은 feature `health`. Aura는 이 crate를 소비하지 않고 trait만 구현(§1.14) |
+| `guardrail` | `crates/nopsy-guardrail/` | Rust 라이브러리 | 입출력 가드레일·미디어 SSRF 검증 구현. `nopsy-gateway`와 Aura LLM Gateway가 공유(§1.14) |
+| `cache` | `crates/nopsy-cache/` | Rust 라이브러리 | 응답 캐시 정책·Exact/시맨틱 저장 구현. Valkey·`ml-onnx`는 feature(§1.14) |
+| `route` | `crates/nopsy-route/` | Rust 라이브러리 | Nopsy `ModelRouter`·`EndpointRouter` 구현. NPU 헬스 라우팅은 feature `health`. Aura는 이 crate를 소비하지 않고 trait만 구현(§1.14) |
 | `proto` | `crates/nopsy-proto/` | Rust (`tonic`, `prost`) | 벤더링된 `rbln_services.proto` 스키마 및 gRPC 생성 코드 버전 관리 |
-| `gateway` | `crates/nopsy-gateway/` | Rust (`axum`, `hyper`, `tokio`) | OpenAI·Cohere Rerank·Ollama 호환 인그레스, `VirtualKey` 인증·쿼터·일 단위 사용량 집계·Prometheus 메트릭. 가드레일·캐시·라우팅 구현은 공유 crate를 주입한다(§1.14, 추출 전에는 `gateway` 내부 모듈) |
+| `gateway` | `crates/nopsy-gateway/` | Rust (`axum`, `hyper`, `tokio`) | OpenAI·Cohere Rerank·Ollama 호환 인그레스, `VirtualKey` 인증·쿼터·일 단위 사용량 집계·Prometheus 메트릭. 가드레일·캐시·라우팅 구현은 공유 crate를 주입한다(§1.14) |
 | `telemetry` | `crates/nopsy-telemetry/` | Rust (`tonic`, OTel) | 노드별 `RSMD` gRPC 및 Kubelet `PodResourcesLister` 수집, Pod별 NPU 상태 스냅샷을 `Valkey`로 발행, Prometheus/OTLP 메트릭 익스포트 |
 | `operator` | `crates/nopsy-operator/` | Rust (`kube-rs`, `k8s-openapi`) | `NopsyModel`·`NopsyProfile` CRD 정의·검증, NPU 제품별 서빙 인자·DRA claim 매핑, Warm-up `Job` → `Deployment` 순서 제어, 모델 카탈로그 `ConfigMap` 생성, (M6) llm-d 기반 P/D 풀 렌더링, (M9) 진단 세션 Pod |
 | `admin` (M8) | `crates/nopsy-admin/` | Rust (`axum`, `kube-rs`) | 관리 API: 사용량·키·NPU·모델 조회, 키 `Secret`·`nopsy-routing`·`NopsyModel`·`NopsyProfile` 편집(§1.12, §3.11), 프로파일 Pod 진단 호출·트레이스 스트리밍(§1.13), 콘솔 정적 파일 서빙 |
@@ -484,9 +484,9 @@ status:
 - 프로파일 Pod 라벨은 `nopsy.ai/profile=<session>`과 `nopsy.ai/role=profile`만 쓰고 `nopsy.ai/model`은 붙이지 않는다. 컴파일 캐시 PVC `<model>-compile-cache`를 마운트한다. 파일 사이드카는 `RBLN_PROFILER_DIR`를 읽기 전용으로 열고 `filePort`에서 `*.pb`만 제공한다.
 - 세션 삭제·TTL 만료 시 `operator`가 Pod·claim을 지우고 drain 어노테이션을 제거한다. 모델 조정은 원래 replica로 되돌린다.
 
-### 3.13 공유 파이프라인 crate와 Aura 홉 (계획)
+### 3.13 공유 파이프라인 crate와 Aura 홉
 
-계약은 §1.14. 아래는 추출 이후의 crate 경계와 `aura + nopsy` 와이어다. 코드가 들어오기 전에는 현행 `nopsy-gateway` 내부 모듈이 구현이다. 계획 crate의 내부 설계는 `crates/nopsy-guardrail/DESIGN.md`·`crates/nopsy-cache/DESIGN.md`·`crates/nopsy-route/DESIGN.md`.
+계약은 §1.14. 아래는 crate 경계와 `aura + nopsy` 와이어다. 세 crate는 추출되어 있고 `nopsy-gateway`가 path로 주입한다. Aura 소비는 Aura 저장소 일정이다. 내부 설계는 `crates/nopsy-guardrail/DESIGN.md`·`crates/nopsy-cache/DESIGN.md`·`crates/nopsy-route/DESIGN.md`.
 
 | crate | 담는 구현 | feature |
 |------|-----------|---------|
@@ -520,7 +520,7 @@ Aura lab/CI는 메모리 L1이다. 다중 레플리카 L2는 Aura 클러스터�
 
 **`aura + nopsy` 홉**
 
-- Aura는 테넌트마다 Nopsy VirtualKey를 `Authorization: Bearer nopsy_vk_<id>_<secret>`로 붙인다. 매핑과 토큰은 `aura-llm-gateway`에만 마운트하는 Secret이다. 키 발급·정본은 Nopsy `keys.yaml`이다. Aura는 그 Secret을 파일 워처로 핫 리로드한다. 매핑이 없는 테넌트는 `403`이며 기본 키·공유 키는 쓰지 않는다.
+- Aura는 테넌트마다 Nopsy VirtualKey를 `Authorization: Bearer nopsy_vk_<id>_<secret>`로 붙인다. 매핑과 토큰은 `aura-llm-gateway`에만 마운트하는 Secret이다. 키 발급·정본은 Nopsy `keys.yaml`이다. Aura는 그 Secret 파일을 요청마다 다시 읽는다. 매핑이 없는 테넌트는 `403`이며 기본 키·공유 키는 쓰지 않는다.
 - 홉 키는 `vault_roundtrip: false`, `semantic_cache_enabled: false`다. `allowed_models`는 Aura가 이 홉에 넣을 **실제 모델 이름**을 모두 담는다. 빈 목록은 거절이다(§3.7).
 - Aura 1단의 Nopsy 모델 목록 정본은 그 키로 호출한 Nopsy `GET /v1/models`다. lab은 같은 이름을 `providers.json`에 고정할 수 있다.
 - 요청 `model`은 Aura 1단이 고른 실제 이름이다. `aura-auto`와 Nopsy 가상 모델 이름은 넣지 않는다. Nopsy 1단은 실제 모델 이름을 그대로 받는다(§3.7).

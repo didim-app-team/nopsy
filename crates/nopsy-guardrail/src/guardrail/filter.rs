@@ -28,6 +28,8 @@ pub struct ScanFilter {
     scanner: Arc<Scanner>,
     vault: Arc<Vault>,
     mode: Mode,
+    /// `false`면 Vault 가명화·복원을 하지 않고 남은 PII를 차단한다.
+    vault_roundtrip: bool,
     buf: String,
     /// `buf` 앞에서 이미 소비한 마지막 문자(경계 규칙용).
     prev: Option<char>,
@@ -37,10 +39,15 @@ pub struct ScanFilter {
 
 impl ScanFilter {
     pub fn new(scanner: Arc<Scanner>, vault: Arc<Vault>, mode: Mode) -> Self {
+        Self::with_vault_roundtrip(scanner, vault, mode, true)
+    }
+
+    pub fn with_vault_roundtrip(scanner: Arc<Scanner>, vault: Arc<Vault>, mode: Mode, vault_roundtrip: bool) -> Self {
         Self {
             scanner,
             vault,
             mode,
+            vault_roundtrip,
             buf: String::new(),
             prev: None,
             blocked: false,
@@ -80,6 +87,13 @@ impl ScanFilter {
                     self.buf.clear();
                     return out;
                 }
+                (Kind::Pii, _) if !self.vault_roundtrip => {
+                    self.triggered.insert(def.name);
+                    self.blocked = true;
+                    out.blocked = true;
+                    self.buf.clear();
+                    return out;
+                }
                 (Kind::Pii, Mode::Input) => {
                     out.text.push_str(&self.vault.tokenize(def.entity, raw));
                     out.redacted = true;
@@ -90,6 +104,7 @@ impl ScanFilter {
                     out.redacted = true;
                     self.triggered.insert(def.name);
                 }
+                (Kind::Token, Mode::Output) if !self.vault_roundtrip => out.text.push_str(raw),
                 (Kind::Token, Mode::Output) => match self.vault.restore(raw) {
                     Some(original) => out.text.push_str(&original),
                     None => out.text.push_str(raw),

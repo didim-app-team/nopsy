@@ -1,14 +1,21 @@
 //! SSRF 방어: 차단 대역 판정, 해석 결과 검증, DNS 리바인딩 방지(검증한 IP로 연결 고정), 리다이렉트 비추종.
 
-use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
-
-use async_trait::async_trait;
-use futures::StreamExt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::MediaError;
+#[cfg(feature = "media")]
+use std::io;
+#[cfg(feature = "media")]
+use std::net::SocketAddr;
+#[cfg(feature = "media")]
+use std::sync::Arc;
+#[cfg(feature = "media")]
+use std::time::Duration;
+
+#[cfg(feature = "media")]
+use async_trait::async_trait;
+#[cfg(feature = "media")]
+use futures::StreamExt;
 
 /// 루프백·사설·링크로컬(클라우드 메타데이터 `169.254.169.254` 포함)·CGNAT·멀티캐스트·예약·문서용 대역.
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
@@ -73,13 +80,16 @@ fn blocked_v6(ip: Ipv6Addr) -> bool {
         || (s[0] == 0x2001 && s[1] == 0x0DB8) // documentation
 }
 
+#[cfg(feature = "media")]
 #[async_trait]
 pub trait Resolve: Send + Sync {
     async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>>;
 }
 
+#[cfg(feature = "media")]
 pub struct SystemResolver;
 
+#[cfg(feature = "media")]
 #[async_trait]
 impl Resolve for SystemResolver {
     async fn lookup(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
@@ -87,12 +97,14 @@ impl Resolve for SystemResolver {
     }
 }
 
+#[cfg(feature = "media")]
 #[async_trait]
 pub trait ImageFetcher: Send + Sync {
     /// 허용 목록·스킴 검사를 통과한 URL의 본문을 최대 `max_bytes`까지 가져온다.
     async fn fetch(&self, url: &reqwest::Url, max_bytes: u64) -> Result<Vec<u8>, MediaError>;
 }
 
+#[cfg(feature = "media")]
 pub struct HttpsFetcher {
     resolver: Arc<dyn Resolve>,
     timeout: Duration,
@@ -101,12 +113,14 @@ pub struct HttpsFetcher {
     pub(crate) allow_plain_loopback: bool,
 }
 
+#[cfg(feature = "media")]
 impl Default for HttpsFetcher {
     fn default() -> Self {
         Self::new(Arc::new(SystemResolver))
     }
 }
 
+#[cfg(feature = "media")]
 impl HttpsFetcher {
     pub fn new(resolver: Arc<dyn Resolve>) -> Self {
         Self {
@@ -118,10 +132,12 @@ impl HttpsFetcher {
     }
 }
 
+#[cfg(feature = "media")]
 fn blocked(host: &str, ip: IpAddr) -> MediaError {
     MediaError::BlockedAddress(format!("{host} → {ip}"))
 }
 
+#[cfg(feature = "media")]
 #[async_trait]
 impl ImageFetcher for HttpsFetcher {
     async fn fetch(&self, url: &reqwest::Url, max_bytes: u64) -> Result<Vec<u8>, MediaError> {
@@ -183,7 +199,7 @@ impl ImageFetcher for HttpsFetcher {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 mod tests {
     use super::*;
     use axum::Router;

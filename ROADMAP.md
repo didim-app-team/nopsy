@@ -23,7 +23,7 @@
 | **M7** | 하드웨어 재고 기반 자동 배치 플래너 (카드 경계 정렬·메모리 적합·목표별 TP/replica 선택) | `nopsy-operator` 재고·사양표·플래너, `NopsyModel.spec.placement` | **완료** — 7.1~7.3 배치, 7.4 검증·성적표, 7.5 조각화 방지·재배치(실장비·실 DRA 스모크는 보류) |
 | **M8** | 관리 API(backend) + 관리 콘솔(frontend): 사용량·실시간 모니터링·NPU·모델 조회, 키·가상 모델·`NopsyModel`·배치 운영 설정 편집 | `crates/nopsy-admin`, `frontend/`, `deploy/k8s/base/admin/` | 완료 |
 | **M9** | RBLN Profiler 진단 세션: 격리 Pod, Profile 탭, `/start_profile`·추론·`/stop_profile`, 트레이스 다운로드 | `NopsyProfile`, `operator` 세션 조정, `admin`·`frontend` Profile | 완료 (실 NPU `.pb`·transformers 온라인 start/stop은 보류) |
-| **M10** | 가드레일·캐시·2단 라우팅을 crate로 추출. Aura는 가드레일·캐시 crate와 `nopsy-common` 라우팅 trait을 쓴다 | `nopsy-guardrail`, `nopsy-cache`, `nopsy-route`, Aura 홉 계약 | 계획 (문서 반영, 코드 미착수) |
+| **M10** | 가드레일·캐시·2단 라우팅을 crate로 추출. Aura는 가드레일·캐시 crate와 `nopsy-common` 라우팅 trait을 쓴다 | `nopsy-guardrail`, `nopsy-cache`, `nopsy-route`, Aura 홉 계약 | 추출 완료 (Aura 소비는 Aura ROADMAP) |
 
 ---
 
@@ -188,7 +188,7 @@
 - **범위 밖**: 실제 NPU에서 `--device-ids` 생략 기동, RoCE handshake, Cold Compile 2시간 실측.
 - **구현 결과 (2026-12)**: `vllm` 경로에서 `--rbln-num-devices-per-local-rank`를 빼고, LMCache에 `PYTHONHASHSEED=0`·`LMCACHE_CHUNK_SIZE`를 넣었다. STT는 `transformers`만 허용하고, `transformers` `subBlockSize == blockSize`를 허용한다. P/D 사이드 채널은 5559/5659, NIC 2개 이상이면 pcieRoot distinct, 프로브는 `/v1/models`·liveness `/health`·`progressDeadlineSeconds` 7200이다. `health==1`은 서킷을 열지 않고, CR13 저온 `P10`은 정상으로 둔다. Llama 샘플은 ATOM 레시피로 바꾸고 MiniMax 집계 CR13 `vllm` 샘플을 추가했다. `cargo fmt`·`clippy -D warnings`·`cargo test --workspace` 통과.
 
-### M10. 공유 파이프라인 crate (계획)
+### M10. 공유 파이프라인 crate
 목표: 가드레일·응답 캐시·2단 라우팅 구현을 `nopsy-gateway`에서 빼고, `nopsy-gateway`와 Aura LLM Gateway가 같은 crate를 쓴다. 바이너리는 둘로 남긴다. 계약은 ARCHITECTURE.md §1.7·§1.14·§3.13. Aura 쪽 소비·홉 배선은 Aura `ROADMAP.md`가 담당한다.
 
 - **결정 사항**:
@@ -205,13 +205,13 @@
   - **Verify**: §3.13이 Aura Vault 왕복, 홉 키 `vault_roundtrip: false`, 캐시 프로파일 `aura`/`nopsy`, Aura Fallback 뒤 2단 URL, `allowed_models` 실제 이름, `GET /v1/models`, git `rev` 핀, Aura Valkey L2를 적는다.
 - **Step 10.1c 아키텍트 검토 반영 (완료, 2027-01)**: 캐시 프로파일 `aura`를 현행 Aura 계약 전부로 맞추고, `4xx` 비폴백, Aura의 `nopsy-route` 비소비, embeddings 홉, 매핑 없는 테넌트 `403`, 홉 ML은 Aura만, 추출 탈결합·`[patch]` 규칙을 고정한다.
   - **Verify**: §3.13 프로파일 `aura`가 `tool_calls` 저장·stream 키 제외·해석된 모델을 적고, 홉이 embeddings·`403`·`4xx` 비폴백·ML은 Aura만을 적는다. Aura 소비 crate 목록에 `nopsy-route`가 없다.
-- **Step 10.2 `nopsy-guardrail` 추출**: `guardrail`·`media` 구현과 테스트를 crate로 옮긴다. `media` 오류는 crate 자체 타입으로 바꾸고 `nopsy-gateway`는 path로 다시 붙인다. `ml_from_settings`는 crate 자체 설정 타입을 받고 `nopsy-gateway`의 `MlSettings`에 의존하지 않는다. `guard_stream`의 스트림 오류는 `reqwest`에 묶지 않는다. `media` fetch는 feature `media`다. `vault_roundtrip`이 `false`면 가명화·복원·ML을 생략하고 남은 PII는 차단한다. 첫 코드와 함께 workspace 멤버와 `DESIGN.md`의 `## Commands`를 추가한다.
+- **Step 10.2 `nopsy-guardrail` 추출 (완료, 2027-01)**: `guardrail`·`media` 구현과 테스트를 crate로 옮긴다. `media` 오류는 crate 자체 타입으로 바꾸고 `nopsy-gateway`는 path로 다시 붙인다. `ml_from_settings`는 crate 자체 설정 타입을 받고 `nopsy-gateway`의 `MlSettings`에 의존하지 않는다. `guard_stream`의 스트림 오류는 `reqwest`에 묶지 않는다. `media` fetch는 feature `media`다. `vault_roundtrip`이 `false`면 가명화·복원·ML을 생략하고 남은 PII는 차단한다. 첫 코드와 함께 workspace 멤버와 `DESIGN.md`의 `## Commands`를 추가한다.
   - **Verify**: `cargo test -p nopsy-guardrail`와 `cargo test -p nopsy-gateway` 통과. 홉 키에서 Vault 토큰이 두 번 바뀌지 않는다.
-- **Step 10.3 `nopsy-cache` 추출**: 정책에서 `VirtualKey`를 제거하고 `CacheSubject { tenant_id, guard_policy_id, semantic_cache_enabled }`와 `http::HeaderMap` 또는 호출자가 파싱한 `no_cache`를 쓴다. `record`의 `SharedAction`은 crate 자체 타입으로 바꾼다. `record_stream` 오류는 `reqwest`에 묶지 않는다. `CacheSettings` 기본값은 `serde_yaml` 없이 둔다. 정책 프로파일 `nopsy`·`aura`를 둔다. 첫 코드와 함께 workspace 멤버와 `DESIGN.md`의 `## Commands`를 추가한다.
+- **Step 10.3 `nopsy-cache` 추출 (완료, 2027-01)**: 정책에서 `VirtualKey`를 제거하고 `CacheSubject { tenant_id, guard_policy_id, semantic_cache_enabled }`와 `http::HeaderMap` 또는 호출자가 파싱한 `no_cache`를 쓴다. `record`의 `SharedAction`은 crate 자체 타입으로 바꾼다. `record_stream` 오류는 `reqwest`에 묶지 않는다. `CacheSettings` 기본값은 `serde_yaml` 없이 둔다. 정책 프로파일 `nopsy`·`aura`를 둔다. 첫 코드와 함께 workspace 멤버와 `DESIGN.md`의 `## Commands`를 추가한다.
   - **Verify**: `cargo test -p nopsy-cache`와 기존 cache 통합 테스트 통과. 프로파일 `nopsy`는 기존 BYPASS·`stop` 저장을 유지하고, `aura`는 `temperature` 생략 캐시·`length`만 미저장·`tool_calls` 저장·해석된 모델 키를 지킨다.
-- **Step 10.4 `nopsy-route` 추출**: 카탈로그·정적 엔드포인트·affinity를 옮기고, NPU 헬스는 feature `health`로 연다. 소비자는 `nopsy-gateway`다. 첫 코드와 함께 workspace 멤버와 `DESIGN.md`의 `## Commands`를 추가한다.
+- **Step 10.4 `nopsy-route` 추출 (완료, 2027-01)**: 카탈로그·정적 엔드포인트·affinity를 옮기고, NPU 헬스는 feature `health`로 연다. 소비자는 `nopsy-gateway`다. 첫 코드와 함께 workspace 멤버와 `DESIGN.md`의 `## Commands`를 추가한다.
   - **Verify**: `cargo test -p nopsy-route`와 기존 health_routing 테스트 통과.
-- **Step 10.5 `nopsy-gateway` 재배선**: 핸들러는 공유 crate trait 구현만 주입한다. 기존 단위·통합 테스트의 기대값은 바꾸지 않는다.
+- **Step 10.5 `nopsy-gateway` 재배선 (완료, 2027-01)**: 핸들러는 공유 crate trait 구현만 주입한다. 기존 단위·통합 테스트의 기대값은 바꾸지 않는다.
   - **Verify**: `cargo test -p nopsy-gateway`와 workspace 테스트 통과.
 
 - **범위 밖(M10)**: 게이트웨이 바이너리 통합, 쿼터 공유, Aura `$` 예산을 Nopsy로 옮기는 일, L3 `VectorStore` 교체.

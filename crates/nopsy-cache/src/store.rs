@@ -7,6 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use nopsy_common::CacheStore;
+#[cfg(feature = "valkey")]
 use redis::aio::ConnectionManager;
 
 use super::CacheSettings;
@@ -104,10 +105,12 @@ impl TieredCache {
 }
 
 /// Valkey L2. 장애는 Miss/무시로 처리한다.
+#[cfg(feature = "valkey")]
 pub struct ValkeyCache {
     conn: ConnectionManager,
 }
 
+#[cfg(feature = "valkey")]
 impl ValkeyCache {
     pub async fn connect(url: &str) -> redis::RedisResult<Self> {
         Ok(Self {
@@ -116,6 +119,7 @@ impl ValkeyCache {
     }
 }
 
+#[cfg(feature = "valkey")]
 #[async_trait]
 impl CacheStore for ValkeyCache {
     async fn get(&self, key: &str) -> Option<Bytes> {

@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "crates/nopsy-common",
+    "crates/nopsy-guardrail",
+    "crates/nopsy-cache",
+    "crates/nopsy-route",
     "crates/nopsy-gateway",
     "crates/nopsy-proto",
     "crates/nopsy-telemetry",
@@ -17,6 +20,9 @@ rust-version = "1.94"
 
 [workspace.dependencies]
 nopsy-common = { path = "crates/nopsy-common" }
+nopsy-guardrail = { path = "crates/nopsy-guardrail" }
+nopsy-cache = { path = "crates/nopsy-cache" }
+nopsy-route = { path = "crates/nopsy-route" }
 nopsy-operator = { path = "crates/nopsy-operator" }
 nopsy-proto = { path = "crates/nopsy-proto" }
 utoipa = "5"

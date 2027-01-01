@@ -329,6 +329,7 @@ pub async fn create_key(
         daily_token_budget,
         guard_policy_id: req.guard_policy_id.filter(|s| !s.trim().is_empty()),
         semantic_cache_enabled: req.semantic_cache_enabled,
+        vault_roundtrip: true,
     };
     keys.push(vk.clone());
     let rv = state.kube.write_keys(if_match_header(&headers), &keys).await?;
@@ -406,6 +407,7 @@ pub async fn patch_key(
             None => cur.guard_policy_id.clone(),
         },
         semantic_cache_enabled: req.semantic_cache_enabled.unwrap_or(cur.semantic_cache_enabled),
+        vault_roundtrip: cur.vault_roundtrip,
     };
     keys[idx] = updated.clone();
     let rv = state.kube.write_keys(if_match_header(&headers), &keys).await?;

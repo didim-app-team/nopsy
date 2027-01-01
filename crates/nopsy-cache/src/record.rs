@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::semantic::SemanticCache;
 use super::store::{Entry, Kind, TieredCache};
-use crate::audit::SharedAction;
+use super::{CacheProfile, SharedAction};
 
 /// 적재 대상 요청의 컨텍스트. 응답이 조건을 만족할 때만 저장한다.
 #[derive(Clone)]
@@ -30,15 +30,26 @@ pub struct SemanticWrite {
     pub embedding: Vec<f32>,
 }
 
-/// 비스트리밍 본문이 적재 조건을 만족하는가: `chat`은 모든 choice가 `finish_reason == "stop"`, `embedding`은 `data` 존재.
+/// 비스트리밍 본문이 적재 조건을 만족하는가.
+/// 프로파일 `nopsy`: `chat`은 모든 choice가 `finish_reason == "stop"`.
+/// 프로파일 `aura`: `chat`은 `length`만 제외(`tool_calls` 저장).
+/// `embedding`은 `data` 존재.
 pub fn json_storable(task: Task, body: &[u8]) -> bool {
+    json_storable_for(CacheProfile::Nopsy, task, body)
+}
+
+pub fn json_storable_for(profile: CacheProfile, task: Task, body: &[u8]) -> bool {
     let Ok(v) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
     match task {
-        Task::Chat => v["choices"]
-            .as_array()
-            .is_some_and(|c| !c.is_empty() && c.iter().all(|c| c["finish_reason"] == "stop")),
+        Task::Chat => v["choices"].as_array().is_some_and(|c| {
+            !c.is_empty()
+                && c.iter().all(|choice| match profile {
+                    CacheProfile::Nopsy => choice["finish_reason"] == "stop",
+                    CacheProfile::Aura => choice["finish_reason"] != "length",
+                })
+        }),
         Task::Embedding => v["data"].as_array().is_some_and(|d| !d.is_empty()),
         _ => false,
     }
@@ -94,7 +105,10 @@ impl CacheWrite {
 
     /// 비스트리밍 응답을 조건 충족 시 적재한다.
     pub fn store_json(&self, body: &Bytes, output: GuardrailAction) {
-        if output == GuardrailAction::Allow && body.len() <= self.max() && json_storable(self.task, body) {
+        if output == GuardrailAction::Allow
+            && body.len() <= self.max()
+            && json_storable_for(self.cache.settings.profile, self.task, body)
+        {
             self.put(Entry {
                 kind: Kind::Json,
                 body: body.clone(),
@@ -103,9 +117,9 @@ impl CacheWrite {
     }
 
     /// SSE 스트림을 통과시키며 기록하고, 정상 종료 시 조건 충족이면 적재한다. 클라이언트가 중간에 끊으면 적재하지 않는다.
-    pub fn record_stream<S>(self, stream: S, output: SharedAction) -> impl Stream<Item = reqwest::Result<Bytes>>
+    pub fn record_stream<S, E>(self, stream: S, output: SharedAction) -> impl Stream<Item = Result<Bytes, E>>
     where
-        S: Stream<Item = reqwest::Result<Bytes>>,
+        S: Stream<Item = Result<Bytes, E>>,
     {
         #[derive(Default)]
         struct Rec {
@@ -125,7 +139,7 @@ impl CacheWrite {
                 });
             }
         })
-        .filter_map(|()| async { None::<reqwest::Result<Bytes>> });
+        .filter_map(|()| async { None::<Result<Bytes, E>> });
         stream
             .inspect(move |item| {
                 let mut r = r1.lock().unwrap();
@@ -182,6 +196,16 @@ mod tests {
         assert!(!json_storable(
             Task::Chat,
             br#"{"choices":[{"finish_reason":"stop"},{"finish_reason":"tool_calls"}]}"#
+        ));
+        assert!(json_storable_for(
+            CacheProfile::Aura,
+            Task::Chat,
+            br#"{"choices":[{"finish_reason":"tool_calls"}]}"#
+        ));
+        assert!(!json_storable_for(
+            CacheProfile::Aura,
+            Task::Chat,
+            br#"{"choices":[{"finish_reason":"length"}]}"#
         ));
         assert!(!json_storable(Task::Chat, br#"{"choices":[]}"#));
         assert!(!json_storable(Task::Chat, b"not json"));

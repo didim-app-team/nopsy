@@ -25,11 +25,17 @@ use vault::Vault;
 struct VaultGuard {
     scanner: Arc<Scanner>,
     vault: Arc<Vault>,
+    vault_roundtrip: bool,
 }
 
 impl OutputGuard for VaultGuard {
     fn text_filter(&self) -> Box<dyn TextFilter> {
-        Box::new(ScanFilter::new(self.scanner.clone(), self.vault.clone(), Mode::Output))
+        Box::new(ScanFilter::with_vault_roundtrip(
+            self.scanner.clone(),
+            self.vault.clone(),
+            Mode::Output,
+            self.vault_roundtrip,
+        ))
     }
 }
 
@@ -82,8 +88,10 @@ impl GuardrailEngine for Guardrail {
         let mut action = GuardrailAction::Allow;
         let mut triggered: BTreeSet<&'static str> = BTreeSet::new();
         let mut corpus = String::new();
+        let vault_roundtrip = req.vault_roundtrip;
         fields::visit_input_texts(&mut req.body, &mut |text| {
-            let mut f = ScanFilter::new(self.scanner.clone(), vault.clone(), Mode::Input);
+            let mut f =
+                ScanFilter::with_vault_roundtrip(self.scanner.clone(), vault.clone(), Mode::Input, vault_roundtrip);
             let (a, b) = (f.feed(text), f.finish());
             triggered.extend(f.triggered());
             if a.blocked || b.blocked {
@@ -92,13 +100,14 @@ impl GuardrailEngine for Guardrail {
                 action = action.merge(GuardrailAction::Redacted);
                 *text = a.text + &b.text;
             }
-            if self.ml.is_some() && corpus.len() < ML_MAX_CHARS * 8 {
+            if vault_roundtrip && self.ml.is_some() && corpus.len() < ML_MAX_CHARS * 8 {
                 corpus.push_str(text);
                 corpus.push('\n');
             }
         });
         let mut ml_score = None;
-        if action != GuardrailAction::Blocked
+        if vault_roundtrip
+            && action != GuardrailAction::Blocked
             && let Some(ml) = &self.ml
             && !corpus.trim().is_empty()
         {
@@ -119,6 +128,7 @@ impl GuardrailEngine for Guardrail {
             Some(Arc::new(VaultGuard {
                 scanner: self.scanner.clone(),
                 vault,
+                vault_roundtrip,
             }))
         };
         InputVerdict {
@@ -132,7 +142,7 @@ impl GuardrailEngine for Guardrail {
 }
 
 /// 설정으로 ML 분류기를 만든다. `ml-onnx` feature 없이 빌드했거나 모델을 못 읽으면 오류(기동 실패 = 보안상 fail-closed).
-pub fn ml_from_settings(s: &crate::config::MlSettings) -> Result<Arc<classifier::MlGuard>, String> {
+pub fn ml_from_settings(s: &crate::MlSettings) -> Result<Arc<classifier::MlGuard>, String> {
     let cfg = classifier::MlConfig {
         threads: s.threads,
         queue: s.queue,
@@ -159,7 +169,7 @@ pub fn ml_from_settings(s: &crate::config::MlSettings) -> Result<Arc<classifier:
     #[cfg(not(feature = "ml-onnx"))]
     {
         let _ = cfg;
-        Err("guardrail_ml requires building nopsy-gateway with `--features ml-onnx`".to_string())
+        Err("guardrail_ml requires building with `--features ml-onnx`".to_string())
     }
 }
 
@@ -197,6 +207,7 @@ mod tests {
             audio_bytes: None,
             tenant_id: "t".into(),
             route_hint: None,
+            vault_roundtrip: true,
         }
     }
 
@@ -259,6 +270,7 @@ mod tests {
         let guard = VaultGuard {
             scanner: Arc::new(Scanner::new()),
             vault,
+            vault_roundtrip: true,
         };
         let f = guard.text_filter();
         drop(guard);
@@ -318,7 +330,7 @@ mod tests {
 
     #[test]
     fn ml_settings_with_missing_files_fail_to_start() {
-        let s: crate::config::MlSettings = serde_yaml::from_str(
+        let s: crate::MlSettings = serde_yaml::from_str(
             "{onnxruntime_lib: /nope/libonnxruntime.so, model_path: /nope/m.onnx, tokenizer_path: /nope/t.json}",
         )
         .unwrap();
@@ -327,5 +339,62 @@ mod tests {
             (50, 2, true, 0.5)
         );
         assert!(ml_from_settings(&s).is_err());
+    }
+
+    #[tokio::test]
+    async fn hop_key_blocks_leftover_pii_without_vault_or_ml() {
+        struct Panics;
+        impl classifier::Scorer for Panics {
+            fn score(&self, _: &str) -> Result<f32, String> {
+                panic!("홉 키에서는 ML을 호출하면 안 된다")
+            }
+        }
+        let ml = Arc::new(classifier::MlGuard::new(
+            Arc::new(Panics),
+            classifier::MlConfig::default(),
+        ));
+        let g = Guardrail::new().with_ml(ml);
+        let mut leftover = req(json!({"messages":[{"role":"user","content":"제 메일은 a@b.com 입니다"}]}));
+        leftover.vault_roundtrip = false;
+        let v = g.check_input(&mut leftover).await;
+        assert_eq!(v.action, GuardrailAction::Blocked);
+        assert_eq!(v.triggered, ["pii_email"]);
+        assert_eq!(leftover.body["messages"][0]["content"], "제 메일은 a@b.com 입니다");
+        assert!(v.output.is_none());
+
+        let mut leftover_embed = req(json!({"model":"bge-m3","input":"제 메일은 a@b.com 입니다"}));
+        leftover_embed.task = Task::Embedding;
+        leftover_embed.vault_roundtrip = false;
+        let v = g.check_input(&mut leftover_embed).await;
+        assert_eq!(v.action, GuardrailAction::Blocked);
+        assert_eq!(v.triggered, ["pii_email"]);
+        assert_eq!(leftover_embed.body["input"], "제 메일은 a@b.com 입니다");
+        assert!(v.output.is_none());
+
+        let mut tokenized =
+            req(json!({"messages":[{"role":"user","content":"제 메일은 [[PII:EMAIL:aabbccddeeff]] 입니다"}]}));
+        tokenized.vault_roundtrip = false;
+        let v = g.check_input(&mut tokenized).await;
+        assert_eq!(v.action, GuardrailAction::Allow);
+        assert_eq!(
+            tokenized.body["messages"][0]["content"],
+            "제 메일은 [[PII:EMAIL:aabbccddeeff]] 입니다"
+        );
+        let mut resp = json!({"choices":[{"message":{"content":"확인: [[PII:EMAIL:aabbccddeeff]]"}}]});
+        let out = guard_json(v.output.as_deref().unwrap(), &mut resp);
+        assert_eq!(out, GuardrailAction::Allow);
+        assert_eq!(
+            resp["choices"][0]["message"]["content"],
+            "확인: [[PII:EMAIL:aabbccddeeff]]"
+        );
+
+        let mut leaked = req(json!({"messages":[{"role":"user","content":"hi"}]}));
+        leaked.vault_roundtrip = false;
+        let v = g.check_input(&mut leaked).await;
+        let mut resp = json!({"choices":[{"message":{"content":"연락처 a@b.com"}}]});
+        assert_eq!(
+            guard_json(v.output.as_deref().unwrap(), &mut resp),
+            GuardrailAction::Blocked
+        );
     }
 }

@@ -18,6 +18,13 @@ pub struct VirtualKey {
     pub guard_policy_id: Option<String>,
     #[serde(default)]
     pub semantic_cache_enabled: bool,
+    /// 생략하거나 `true`면 Vault 가명화·복원. `aura + nopsy` 홉 키만 `false`.
+    #[serde(default = "default_true")]
+    pub vault_roundtrip: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl VirtualKey {
@@ -40,5 +47,8 @@ mod tests {
         assert!(!k.allows_model("b"));
         assert_eq!(k.daily_token_budget, None);
         assert!(!k.semantic_cache_enabled);
+        assert!(k.vault_roundtrip);
+        let hop: VirtualKey = serde_yaml::from_str(&format!("{y}vault_roundtrip: false\n")).unwrap();
+        assert!(!hop.vault_roundtrip);
     }
 }

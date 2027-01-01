@@ -11,9 +11,9 @@ use nopsy_common::{CacheStore, Embedder, VectorEntry, VectorStore};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::Clock;
 use super::policy::SemanticQuery;
 use super::store::Entry;
-use crate::quota::Clock;
 
 fn d_threshold() -> f32 {
     0.94
@@ -44,7 +44,12 @@ pub struct SemanticSettings {
 
 impl Default for SemanticSettings {
     fn default() -> Self {
-        serde_yaml::from_str("{}").expect("defaults")
+        Self {
+            similarity_threshold: d_threshold(),
+            l3_ttl_secs: d_ttl(),
+            max_entries: d_max_entries(),
+            embed_timeout_ms: d_embed_timeout(),
+        }
     }
 }
 
@@ -174,7 +179,7 @@ pub fn from_config(
     #[cfg(not(feature = "ml-onnx"))]
     {
         let _ = (cfg, blobs, clock);
-        Err("cache.semantic requires building nopsy-gateway with `--features ml-onnx`".to_string())
+        Err("cache.semantic requires building nopsy-cache with `--features ml-onnx`".to_string())
     }
 }
 

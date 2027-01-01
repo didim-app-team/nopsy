@@ -1,0 +1,35 @@
+[package]
+name = "nopsy-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "nopsy_cache"
+
+[dependencies]
+nopsy-common.workspace = true
+async-trait.workspace = true
+bytes.workspace = true
+futures.workspace = true
+http.workspace = true
+moka.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+redis = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+
+[features]
+default = []
+valkey = ["dep:redis"]
+ml-onnx = ["dep:ort", "dep:tokenizers"]
+
+[dev-dependencies]
+serde_yaml.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

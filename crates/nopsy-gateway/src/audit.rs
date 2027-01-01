@@ -2,11 +2,12 @@
 //! (ID·열거형·수치·스캐너 이름만).
 
 use std::io::Write;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nopsy_common::{GuardrailAction, RoutingInfo, Usage};
 use serde::Serialize;
+
+pub use nopsy_cache::SharedAction;
 
 use crate::ollama::now_rfc3339;
 
@@ -95,32 +96,6 @@ pub struct MemoryAudit(pub Mutex<Vec<serde_json::Value>>);
 impl AuditSink for MemoryAudit {
     fn write(&self, rec: &AuditRecord) {
         self.0.lock().unwrap().push(serde_json::to_value(rec).unwrap());
-    }
-}
-
-/// 출력 검사 판정을 응답 경로(스트림·비스트림)에서 감사 컨텍스트로 전달하는 공유 핸들. 더 강한 판정만 남는다.
-#[derive(Clone, Default)]
-pub struct SharedAction(Arc<AtomicU8>);
-
-fn code(a: GuardrailAction) -> u8 {
-    match a {
-        GuardrailAction::Allow => 0,
-        GuardrailAction::Redacted => 1,
-        GuardrailAction::Blocked => 2,
-    }
-}
-
-impl SharedAction {
-    pub fn merge(&self, a: GuardrailAction) {
-        self.0.fetch_max(code(a), Ordering::SeqCst);
-    }
-
-    pub fn get(&self) -> GuardrailAction {
-        match self.0.load(Ordering::SeqCst) {
-            0 => GuardrailAction::Allow,
-            1 => GuardrailAction::Redacted,
-            _ => GuardrailAction::Blocked,
-        }
     }
 }
 

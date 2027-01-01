@@ -86,8 +86,13 @@ async fn echo_upstream() -> (SocketAddr, Log) {
         )
             .into_response()
     }
+    async fn embed(State(log): State<Log>, Json(body): Json<Value>) -> Response {
+        log.lock().unwrap().push(body.clone());
+        Json(json!({"data":[{"embedding":[0.1,0.2],"index":0}],"usage":{"prompt_tokens":4}})).into_response()
+    }
     let app = Router::new()
         .route("/v1/chat/completions", post(h))
+        .route("/v1/embeddings", post(embed))
         .with_state(log.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -99,9 +104,9 @@ fn app(addr: SocketAddr) -> (Router, AppState) {
     app_with(addr, Guardrail::new())
 }
 
-fn app_with(addr: SocketAddr, guardrail: Guardrail) -> (Router, AppState) {
+fn app_with_key(addr: SocketAddr, guardrail: Guardrail, key: VirtualKey) -> (Router, AppState) {
     let specs = common::catalog();
-    let eps = ["exaone", "qwen-vl"]
+    let eps = ["exaone", "qwen-vl", "bge-m3"]
         .map(|m| {
             (
                 m.to_string(),
@@ -113,7 +118,6 @@ fn app_with(addr: SocketAddr, guardrail: Guardrail) -> (Router, AppState) {
             )
         })
         .to_vec();
-    let key: VirtualKey = common::key();
     let state = AppState::new(
         Arc::new(StaticKeyStore::new(vec![key])),
         Arc::new(CatalogRouter::new(specs)),
@@ -121,6 +125,10 @@ fn app_with(addr: SocketAddr, guardrail: Guardrail) -> (Router, AppState) {
         Arc::new(guardrail),
     );
     (nopsy_gateway::build_router(state.clone()), state)
+}
+
+fn app_with(addr: SocketAddr, guardrail: Guardrail) -> (Router, AppState) {
+    app_with_key(addr, guardrail, common::key())
 }
 
 fn chat(content: &str) -> Value {
@@ -522,5 +530,66 @@ async fn ml_timeout_fails_closed() {
     assert_eq!(
         records(&sink)[0]["guardrail"]["triggered_scanners"],
         json!(["ml_timeout"])
+    );
+}
+
+#[tokio::test]
+async fn hop_key_does_not_retokenize_vault_tokens_and_blocks_leftover_pii() {
+    let (addr, log) = echo_upstream().await;
+    let mut key = common::key();
+    key.vault_roundtrip = false;
+    let (app, _) = app_with_key(addr, Guardrail::new(), key);
+
+    let token = "[[PII:EMAIL:aabbccddeeff]]";
+    let r = send(
+        &app,
+        post_json("/v1/chat/completions", Some(TOKEN), chat(&format!("메일 {token}"))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["choices"][0]["message"]["content"], format!("메일 {token}"));
+    let sent = log.lock().unwrap()[0]["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(sent, format!("메일 {token}"));
+    assert!(!sent.contains("a@b.com"));
+
+    let r = send(
+        &app,
+        post_json("/v1/chat/completions", Some(TOKEN), chat("제 메일은 a@b.com 입니다")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"]["code"], "input_policy_violation");
+    assert_eq!(log.lock().unwrap().len(), 1, "남은 PII는 업스트림에 가지 않는다");
+
+    let r = send(
+        &app,
+        post_json(
+            "/v1/embeddings",
+            Some(TOKEN),
+            json!({"model":"bge-m3","input": format!("메일 {token}")}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(log.lock().unwrap()[1]["input"], format!("메일 {token}"));
+
+    let r = send(
+        &app,
+        post_json(
+            "/v1/embeddings",
+            Some(TOKEN),
+            json!({"model":"bge-m3","input":"제 메일은 a@b.com 입니다"}),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"]["code"], "input_policy_violation");
+    assert_eq!(
+        log.lock().unwrap().len(),
+        2,
+        "남은 embeddings PII는 업스트림에 가지 않는다"
     );
 }

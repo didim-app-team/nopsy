@@ -68,6 +68,29 @@ impl From<QuotaError> for ApiError {
     }
 }
 
+impl From<crate::media::MediaError> for ApiError {
+    fn from(e: crate::media::MediaError) -> Self {
+        use crate::media::MediaError::*;
+        match e {
+            HostNotAllowed(m) => Self::forbidden_code("image_host_not_allowed", format!("image URL not allowed: {m}")),
+            BlockedAddress(m) => Self::forbidden_code(
+                "image_address_blocked",
+                format!("image host resolves to a blocked address: {m}"),
+            ),
+            InvalidUrl(m) => Self::bad_request("invalid_image_url", m),
+            UnsupportedImageType(m) => Self::bad_request("unsupported_image_type", m),
+            CorruptImage => Self::bad_request("invalid_image", "image header is corrupt or truncated"),
+            TooManyImages { max } => Self::bad_request("too_many_images", format!("at most {max} images per request")),
+            TooLarge { max } => Self::bad_request("image_too_large", format!("image exceeds {max} bytes")),
+            TooManyPixels { max } => {
+                Self::bad_request("image_resolution_too_large", format!("image exceeds {max} pixels"))
+            }
+            Fetch(m) => Self::bad_request("image_fetch_failed", m),
+            UnsupportedAudio(m) => Self::bad_request("unsupported_audio", m),
+        }
+    }
+}
+
 impl From<RouteError> for ApiError {
     fn from(e: RouteError) -> Self {
         match e {

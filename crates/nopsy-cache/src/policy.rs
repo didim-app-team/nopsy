@@ -1,11 +1,29 @@
 //! 캐시 BYPASS 판정과 Exact 키 생성 (ARCHITECTURE.md §3.3).
 
-use axum::http::{HeaderMap, header};
-use nopsy_common::{CanonicalRequest, GuardrailAction, Modality, Protocol, Task, VirtualKey};
+use http::{HeaderMap, header};
+use nopsy_common::{CanonicalRequest, GuardrailAction, Modality, Protocol, Task};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
 use super::CacheSettings;
+
+/// 캐시 정책 프로파일.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CacheProfile {
+    #[default]
+    Nopsy,
+    Aura,
+}
+
+/// 캐시 네임스페이스에 쓰는 키 정보. `VirtualKey`를 받지 않는다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheSubject {
+    pub tenant_id: String,
+    pub guard_policy_id: Option<String>,
+    pub semantic_cache_enabled: bool,
+}
 
 /// 캐시 조회·적재 대상 요청의 키 정보.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,7 +49,7 @@ pub enum Decision {
 
 pub struct Ctx<'a> {
     pub settings: &'a CacheSettings,
-    pub key: &'a VirtualKey,
+    pub subject: &'a CacheSubject,
     pub headers: &'a HeaderMap,
     pub req: &'a CanonicalRequest,
     /// 업스트림으로 보낼 본문(입력 가드레일 적용 후).
@@ -125,11 +143,11 @@ fn system_prompt(msgs: &[Value]) -> String {
 fn namespace_hash(ctx: &Ctx, system: &str, tools: &str) -> String {
     let guard_version = format!(
         "{}@{}",
-        ctx.key.guard_policy_id.as_deref().unwrap_or_default(),
+        ctx.subject.guard_policy_id.as_deref().unwrap_or_default(),
         ctx.settings.guard_policy_version
     );
     sha_hex(&[
-        ctx.key.tenant_id.as_bytes(),
+        ctx.subject.tenant_id.as_bytes(),
         ctx.req.task.as_str().as_bytes(),
         ctx.req.model.as_bytes(),
         system.as_bytes(),
@@ -157,7 +175,7 @@ fn no_cache_header(headers: &HeaderMap) -> bool {
 
 /// L3 적용 범위(ARCHITECTURE §3.3): 활성 키의 텍스트 전용 싱글턴 `chat`(`tool_choice` 없음/`none`).
 fn semantic_query(ctx: &Ctx, msgs: &[Value], ns: &str, params: &str, stream: &[u8]) -> Option<SemanticQuery> {
-    if !ctx.key.semantic_cache_enabled {
+    if !ctx.subject.semantic_cache_enabled {
         return None;
     }
     if !ctx.body.get("tool_choice").is_none_or(|t| t.is_null() || t == "none") {
@@ -180,6 +198,16 @@ fn semantic_query(ctx: &Ctx, msgs: &[Value], ns: &str, params: &str, stream: &[u
 
 pub fn decide(ctx: &Ctx) -> Decision {
     use Decision::Bypass;
+    if ctx.guardrail != GuardrailAction::Allow {
+        return Bypass("guardrail");
+    }
+    if no_cache_header(ctx.headers) {
+        return Bypass("cache_control");
+    }
+    // 프로파일 `aura`는 현행 exact-match만 본다. nopsy BYPASS(모달리티·temperature 생략)는 적용하지 않는다.
+    if ctx.settings.profile == CacheProfile::Aura {
+        return decide_aura(ctx);
+    }
     if ctx.req.protocol != Protocol::OpenAiChat && ctx.req.protocol != Protocol::OpenAiEmbeddings {
         return Bypass("protocol");
     }
@@ -188,12 +216,6 @@ pub fn decide(ctx: &Ctx) -> Decision {
     }
     if ctx.req.input_modalities.iter().any(|m| *m != Modality::Text) {
         return Bypass("modality");
-    }
-    if ctx.guardrail != GuardrailAction::Allow {
-        return Bypass("guardrail");
-    }
-    if no_cache_header(ctx.headers) {
-        return Bypass("cache_control");
     }
     if ctx.fallback_hops > 0 {
         return Bypass("fallback");
@@ -256,26 +278,39 @@ pub fn decide(ctx: &Ctx) -> Decision {
     Decision::Eligible(Plan { key, semantic })
 }
 
+/// Aura 현행 exact-match: `temperature` 생략 캐시, Fallback 저장, stream은 키에 없음, 모델은 해석된 이름.
+fn decide_aura(ctx: &Ctx) -> Decision {
+    use Decision::Bypass;
+    if ctx.req.task != Task::Chat {
+        return Bypass("task");
+    }
+    let Some(messages) = ctx.body.get("messages").and_then(Value::as_array) else {
+        return Bypass("messages");
+    };
+    let settings = ["tools", "tool_choice", "max_tokens", "temperature"].map(|k| ctx.body.get(k));
+    let mut hasher = Sha256::new();
+    serde_json::to_writer(
+        &mut hasher,
+        &(&ctx.subject.tenant_id, &ctx.req.model, messages, settings),
+    )
+    .expect("hashing cannot fail");
+    let key = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    Decision::Eligible(Plan { key, semantic: None })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
 
-    use axum::http::HeaderValue;
+    use http::HeaderValue;
     use nopsy_common::{Modality, Protocol, Task};
     use serde_json::json;
 
     use super::*;
 
-    fn key() -> VirtualKey {
-        VirtualKey {
-            key_id: "vk".into(),
+    fn subject() -> CacheSubject {
+        CacheSubject {
             tenant_id: "ten".into(),
-            secret_sha256: String::new(),
-            allowed_models: vec![],
-            rpm_limit: 1,
-            tpm_limit: 1,
-            max_concurrent_streams: 1,
-            daily_token_budget: None,
             guard_policy_id: Some("strict".into()),
             semantic_cache_enabled: false,
         }
@@ -293,6 +328,7 @@ mod tests {
             audio_bytes: None,
             tenant_id: "ten".into(),
             route_hint: None,
+            vault_roundtrip: true,
         }
     }
 
@@ -303,7 +339,7 @@ mod tests {
 
     struct T {
         settings: CacheSettings,
-        key: VirtualKey,
+        subject: CacheSubject,
         headers: HeaderMap,
         req: CanonicalRequest,
         body: Value,
@@ -315,7 +351,7 @@ mod tests {
         fn chat() -> Self {
             Self {
                 settings: CacheSettings::default(),
-                key: key(),
+                subject: subject(),
                 headers: HeaderMap::new(),
                 req: req(Task::Chat, Protocol::OpenAiChat, false),
                 body: chat_body(),
@@ -332,7 +368,7 @@ mod tests {
         fn decide(&self) -> Decision {
             decide(&Ctx {
                 settings: &self.settings,
-                key: &self.key,
+                subject: &self.subject,
                 headers: &self.headers,
                 req: &self.req,
                 body: &self.body,
@@ -439,7 +475,7 @@ mod tests {
         let base = T::chat().key();
         let ns = |k: &str| k.rsplit_once(':').unwrap().0.to_string();
         let mut t = T::chat();
-        t.key.tenant_id = "other".into();
+        t.subject.tenant_id = "other".into();
         t.req.tenant_id = "other".into();
         assert_ne!(ns(&t.key()), ns(&base));
         let mut t = T::chat();
@@ -452,7 +488,7 @@ mod tests {
         t.body["tools"] = json!([{"type":"function","function":{"name":"f"}}]);
         assert_ne!(ns(&t.key()), ns(&base));
         let mut t = T::chat();
-        t.key.guard_policy_id = Some("lenient".into());
+        t.subject.guard_policy_id = Some("lenient".into());
         assert_ne!(ns(&t.key()), ns(&base));
         let mut t = T::chat();
         t.settings.guard_policy_version = "v2".into();
@@ -472,13 +508,13 @@ mod tests {
     fn semantic_query_only_for_enabled_text_singleton_chat() {
         let mut t = T::chat();
         assert_eq!(semantic(&t), None, "키에서 비활성");
-        t.key.semantic_cache_enabled = true;
+        t.subject.semantic_cache_enabled = true;
         let q = semantic(&t).expect("싱글턴 + 활성");
         assert_eq!(q.text, "hi");
 
         // 질의 텍스트가 달라도 네임스페이스(ns)는 같고, 샘플링·stream·system이 다르면 달라진다.
         let mut t2 = T::chat();
-        t2.key.semantic_cache_enabled = true;
+        t2.subject.semantic_cache_enabled = true;
         t2.body["messages"][1]["content"] = json!("hello there");
         assert_eq!(semantic(&t2).unwrap().ns, q.ns);
         for f in [
@@ -486,16 +522,16 @@ mod tests {
             |t: &mut T| t.req.stream = true,
             |t: &mut T| t.body["messages"][0]["content"] = json!("other"),
             |t: &mut T| t.req.model = "alias2".into(),
-            |t: &mut T| t.key.tenant_id = "other".into(),
+            |t: &mut T| t.subject.tenant_id = "other".into(),
         ] {
             let mut t3 = T::chat();
-            t3.key.semantic_cache_enabled = true;
+            t3.subject.semantic_cache_enabled = true;
             f(&mut t3);
             assert_ne!(semantic(&t3).unwrap().ns, q.ns);
         }
 
         let off = |mut t: T, f: fn(&mut T)| {
-            t.key.semantic_cache_enabled = true;
+            t.subject.semantic_cache_enabled = true;
             f(&mut t);
             semantic(&t)
         };
@@ -525,7 +561,7 @@ mod tests {
             .is_some()
         );
         let mut e = T::embed(json!("x"));
-        e.key.semantic_cache_enabled = true;
+        e.subject.semantic_cache_enabled = true;
         assert_eq!(semantic(&e), None, "embedding은 L3 대상 아님");
     }
 
@@ -547,5 +583,34 @@ mod tests {
         assert_eq!(T::embed(json!([1, 2, 3])).decide(), Decision::Bypass("non_text_input"));
         // embedding은 temperature 규칙의 대상이 아니다.
         assert!(matches!(T::embed(json!("x")).decide(), Decision::Eligible(_)));
+    }
+
+    #[test]
+    fn aura_profile_caches_omitted_temperature_and_fallback() {
+        let mut t = T::chat();
+        t.settings.profile = CacheProfile::Aura;
+        t.body.as_object_mut().unwrap().remove("temperature");
+        t.hops = 1;
+        t.req.stream = true;
+        assert!(matches!(t.decide(), Decision::Eligible(_)));
+        let stream_key = t.key();
+        t.req.stream = false;
+        assert_eq!(t.key(), stream_key, "stream은 키에 넣지 않음");
+        t.body["tools"] = json!([{"type":"function","function":{"name":"x"}}]);
+        assert_ne!(t.key(), stream_key);
+    }
+
+    #[test]
+    fn aura_profile_keeps_multimodal_and_embeddings_out_of_nopsy_bypass() {
+        let mut t = T::chat();
+        t.settings.profile = CacheProfile::Aura;
+        t.req.input_modalities = BTreeSet::from([Modality::Image]);
+        assert!(
+            matches!(t.decide(), Decision::Eligible(_)),
+            "현행 Aura는 이미지 요청도 exact-match"
+        );
+        t.req.task = Task::Embedding;
+        t.req.protocol = Protocol::OpenAiEmbeddings;
+        assert_eq!(t.decide(), Decision::Bypass("task"));
     }
 }

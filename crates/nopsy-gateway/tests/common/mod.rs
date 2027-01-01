@@ -119,6 +119,7 @@ pub fn key() -> VirtualKey {
         daily_token_budget: None,
         guard_policy_id: None,
         semantic_cache_enabled: false,
+        vault_roundtrip: true,
     }
 }
 

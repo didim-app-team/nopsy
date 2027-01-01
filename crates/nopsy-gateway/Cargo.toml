@@ -14,20 +14,20 @@ path = "src/main.rs"
 
 [dependencies]
 nopsy-common.workspace = true
+nopsy-guardrail.workspace = true
+nopsy-cache = { workspace = true, features = ["valkey"] }
+nopsy-route = { workspace = true, features = ["health"] }
 arc-swap.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
-getrandom.workspace = true
-hmac.workspace = true
 http.workspace = true
 moka.workspace = true
 notify.workspace = true
 prometheus.workspace = true
 redis.workspace = true
-regex-automata.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -38,14 +38,13 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-zeroize.workspace = true
 
 ort = { workspace = true, optional = true }
 tokenizers = { workspace = true, optional = true }
 
 [features]
 # 프롬프트 인젝션 ONNX 분류기(ort는 libonnxruntime을 런타임에 동적 로드: ORT_DYLIB_PATH).
-ml-onnx = ["dep:ort", "dep:tokenizers"]
+ml-onnx = ["nopsy-guardrail/ml-onnx", "nopsy-cache/ml-onnx"]
 
 [dev-dependencies]
 http-body-util.workspace = true

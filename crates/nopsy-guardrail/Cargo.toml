@@ -1,0 +1,39 @@
+[package]
+name = "nopsy-guardrail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "nopsy_guardrail"
+
+[dependencies]
+nopsy-common.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+futures.workspace = true
+getrandom.workspace = true
+hmac.workspace = true
+regex-automata.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+reqwest = { workspace = true, optional = true }
+ort = { workspace = true, optional = true }
+tokenizers = { workspace = true, optional = true }
+
+[features]
+# 원격 이미지 `https` fetch·SSRF 클라이언트. 기본으로 켠다.
+default = ["media"]
+media = ["dep:reqwest"]
+# 프롬프트 인젝션 ONNX 분류기(ort는 libonnxruntime을 런타임에 동적 로드).
+ml-onnx = ["dep:ort", "dep:tokenizers"]
+
+[dev-dependencies]
+axum.workspace = true
+serde_yaml.workspace = true

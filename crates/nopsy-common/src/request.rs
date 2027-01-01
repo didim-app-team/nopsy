@@ -61,6 +61,8 @@ pub struct CanonicalRequest {
     pub tenant_id: String,
     /// `x-nopsy-route-hint` 헤더 값.
     pub route_hint: Option<String>,
+    /// 키의 `vault_roundtrip`. `false`면 가명화·복원·ML을 생략하고 남은 PII는 차단한다.
+    pub vault_roundtrip: bool,
 }
 
 /// JSON 안의 `image_url` / `input_audio` 파트를 재귀 탐지한다 (text는 제외).

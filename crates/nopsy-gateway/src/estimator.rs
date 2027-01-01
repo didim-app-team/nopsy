@@ -64,6 +64,7 @@ mod tests {
             audio_bytes,
             tenant_id: String::new(),
             route_hint: None,
+            vault_roundtrip: true,
         }
     }
 

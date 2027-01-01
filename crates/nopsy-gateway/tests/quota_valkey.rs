@@ -37,6 +37,7 @@ async fn fixture(rpm: u32, tpm: u64, inflight: u32, budget: Option<u64>) -> Fixt
         daily_token_budget: budget,
         guard_policy_id: None,
         semantic_cache_enabled: false,
+        vault_roundtrip: true,
     };
     Fixture { limiter, now, key }
 }

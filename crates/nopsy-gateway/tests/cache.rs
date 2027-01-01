@@ -197,6 +197,41 @@ async fn bypass_cases_never_read_or_write() {
     // 이후 일반 요청도 앞의 no-cache 요청이 적재하지 않았으므로 MISS.
     assert_eq!(chat_req(&app, chat("nc")).await.headers[CACHE], "MISS");
 
+    // aura + nopsy 홉: Cache-Control: no-store.
+    let hop = || {
+        let mut r: Request<Body> = post_json("/v1/chat/completions", Some(TOKEN), chat("ns"));
+        r.headers_mut().insert("cache-control", "no-store".parse().unwrap());
+        r
+    };
+    assert_eq!(send(&app, hop()).await.headers[CACHE], "BYPASS");
+    assert_eq!(send(&app, hop()).await.headers[CACHE], "BYPASS");
+    assert_eq!(chat_req(&app, chat("ns")).await.headers[CACHE], "MISS");
+
+    let hop_embed = || {
+        let mut r: Request<Body> = post_json(
+            "/v1/embeddings",
+            Some(TOKEN),
+            json!({"model":"bge-m3","input":"ns-embed"}),
+        );
+        r.headers_mut().insert("cache-control", "no-store".parse().unwrap());
+        r
+    };
+    assert_eq!(send(&app, hop_embed()).await.headers[CACHE], "BYPASS");
+    assert_eq!(send(&app, hop_embed()).await.headers[CACHE], "BYPASS");
+    assert_eq!(
+        send(
+            &app,
+            post_json(
+                "/v1/embeddings",
+                Some(TOKEN),
+                json!({"model":"bge-m3","input":"ns-embed"})
+            ),
+        )
+        .await
+        .headers[CACHE],
+        "MISS"
+    );
+
     // PII(REDACTED) 요청.
     for _ in 0..2 {
         let r = chat_req(&app, chat("메일 a@b.com 으로 회신")).await;

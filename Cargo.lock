@@ -1807,6 +1807,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nopsy-cache"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "http",
+ "moka",
+ "nopsy-common",
+ "ort",
+ "redis",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tokenizers",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "nopsy-common"
 version = "0.1.0"
 dependencies = [
@@ -1828,17 +1849,17 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures",
- "getrandom 0.3.4",
- "hmac",
  "http",
  "http-body-util",
  "moka",
+ "nopsy-cache",
  "nopsy-common",
+ "nopsy-guardrail",
+ "nopsy-route",
  "notify",
  "ort",
  "prometheus",
  "redis",
- "regex-automata",
  "reqwest",
  "serde",
  "serde_json",
@@ -1852,6 +1873,29 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "nopsy-guardrail"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "futures",
+ "getrandom 0.3.4",
+ "hmac",
+ "nopsy-common",
+ "ort",
+ "regex-automata",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tokenizers",
+ "tokio",
  "zeroize",
 ]
 
@@ -1888,6 +1932,20 @@ dependencies = [
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
+]
+
+[[package]]
+name = "nopsy-route"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "futures",
+ "nopsy-common",
+ "redis",
+ "serde_json",
+ "serde_yaml",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

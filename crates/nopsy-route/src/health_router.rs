@@ -213,6 +213,7 @@ mod tests {
             audio_bytes: None,
             tenant_id: String::new(),
             route_hint: None,
+            vault_roundtrip: true,
         }
     }
 

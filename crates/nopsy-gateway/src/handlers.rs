@@ -232,6 +232,7 @@ async fn prepare(
     let mut req = new_request(protocol, task, model, stream, body, modalities);
     req.audio_bytes = audio_bytes;
     req.tenant_id = key.tenant_id.clone();
+    req.vault_roundtrip = key.vault_roundtrip;
     req.route_hint = headers
         .get("x-nopsy-route-hint")
         .and_then(|v| v.to_str().ok())
@@ -377,9 +378,14 @@ async fn json_endpoint(
         let mut st = admit(&state, &key, &mut r, &mut obs).await?;
         // 캐시 판정: 쿼터 승인 뒤에 조회하므로 RPM·동시성 한도는 적중에도 적용된다.
         let default_settings = crate::cache::CacheSettings::default();
+        let subject = policy::CacheSubject {
+            tenant_id: key.tenant_id.clone(),
+            guard_policy_id: key.guard_policy_id.clone(),
+            semantic_cache_enabled: key.semantic_cache_enabled,
+        };
         let decision = policy::decide(&policy::Ctx {
             settings: state.cache.as_ref().map_or(&default_settings, |c| &c.settings),
-            key: &key,
+            subject: &subject,
             headers: &headers,
             req: &r.req,
             body: &r.upstream_body,
@@ -782,6 +788,7 @@ fn new_request(
         audio_bytes: None,
         tenant_id: String::new(),
         route_hint: None,
+        vault_roundtrip: true,
     }
 }
 
