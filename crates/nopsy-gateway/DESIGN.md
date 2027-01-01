@@ -1,6 +1,6 @@
 # nopsy-gateway DESIGN
 
-OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마는 [ARCHITECTURE.md](../../ARCHITECTURE.md) §1, §3.1~§3.9를 따르며 여기서는 내부 구조만 기록한다.
+OpenAI·Cohere Rerank·Ollama 호환 인그레스 프록시. 계약·스키마는 [ARCHITECTURE.md](../../ARCHITECTURE.md) §1, §3.1~§3.9를 따르며 여기서는 내부 구조만 기록한다. 공유 crate 추출은 [ROADMAP.md](../../ROADMAP.md) M10 계획이며, 아래 모듈은 추출 전 현행 소유다. 추출 뒤 `guardrail`·`media`는 [nopsy-guardrail](../nopsy-guardrail/DESIGN.md), `cache`는 [nopsy-cache](../nopsy-cache/DESIGN.md), `catalog`·`endpoints`·`affinity`·`health`·`health_router`·`valkey_sync`는 [nopsy-route](../nopsy-route/DESIGN.md)가 갖고, 이 crate는 trait 구현을 주입한다. 인증·쿼터·메트릭·감사는 이 crate에 남긴다. `aura + nopsy` 홉 와이어는 ARCHITECTURE §3.13. 홉 키 `vault_roundtrip: false`이면 이 게이트웨이는 Vault 가명화·복원과 ML 분류를 하지 않고 검사·차단만 한다.
 
 ## 모듈
 
